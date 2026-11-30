@@ -89,8 +89,6 @@ import java.text.DateFormat;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -535,6 +533,12 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     private boolean videoPaintRevealed;
     /** Set while an unpainted attempt is parked by a pause or quiet hours, waiting to be resumed. */
     private boolean videoPaintAwaitingResume;
+    /**
+     * The player's position when the current paint window opened, re-anchored whenever the window is
+     * re-based. The only thing that turns "no composited frame" into a verdict about the <em>file</em>
+     * rather than about this frame's draw pass — see {@link RenderSilentVerdict}.
+     */
+    private volatile int videoPaintPositionAtArmMs = -1;
     private long videoPaintPausedMs;
     /** True after Immich slideshow / MQTT / version check have been started for this resume. */
     private boolean coreLoopStarted = false;
@@ -1653,16 +1657,37 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
 
     /**
      * The only thing in the app that touches {@code screenBrightness}. It writes exactly what it is
-     * handed, because the upward-only {@code Math.max} this replaced was the sole reason a BACK
-     * tap survived the next rotation tick — and it stopped working the moment a recreated Activity
-     * handed back fresh attributes reading {@code BRIGHTNESS_OVERRIDE_NONE}, which is when the
-     * panel dropped to whatever a stale cache held.
+     * handed — no upward clamp, no remembered floor — because the {@code Math.max} this replaced was
+     * the sole reason a BACK tap survived the next rotation tick, and it stopped working the moment a
+     * recreated Activity handed back fresh attributes reading {@code BRIGHTNESS_OVERRIDE_NONE}, which
+     * is when the panel dropped to whatever a stale cache held.
+     *
+     * <p><b>The one thing it does not write is a level the window already has</b> — see
+     * {@link BrightnessWriteRule}, which owns that decision, the measurement behind it, and why the
+     * comparison is against the live attributes rather than against {@link #lastAppliedBrightness}.
+     * What stays here is the ordering: the field is assigned <em>before</em> the skip test, because it
+     * is what {@code /state} prints as {@code applied}, and a skip path that left the previous value
+     * standing would report a level the window does not hold. If the two ever disagree, that line is
+     * the one that noticed.
+     *
+     * <p>Never gate the <em>call</em> to this method on a change test. {@link BrightnessManager}
+     * reaches it from every sensor sample by design, because a gate above the level would dim a frame
+     * behind a green suite — {@code BrightnessManagerTest#everySensorSampleStillReachesThePanel}. The
+     * saving belongs below that, in this method's own skip, where it cannot be confused with the
+     * panel's brightness.
      */
     private void writeScreenBrightness(float brightness) {
         WindowManager.LayoutParams layoutParams = getWindow().getAttributes();
+        // Before the skip, and from the argument — the ordering the javadoc names. Nothing below may
+        // become conditional on it.
+        lastAppliedBrightness = brightness;
+        if (!BrightnessWriteRule.shouldWrite(layoutParams.screenBrightness, brightness)) {
+            // Nothing to tell the window — and telling it nothing is the point. See that class for why
+            // the comparison is against the attributes rather than against the field above.
+            return;
+        }
         layoutParams.screenBrightness = brightness;
         getWindow().setAttributes(layoutParams);
-        lastAppliedBrightness = brightness;
     }
 
     /**
@@ -3617,10 +3642,15 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         }
     }
 
-    /** The last measured playback rate as a multiple of realtime, or "n/a" before one completes. */
+    /**
+     * The rate clause of the seam and stall lines: the freshest window <em>and</em> the extremes
+     * retained for this attempt. Read {@link PlaybackRateReport} before treating the leading value as a
+     * statement about the lap — it is one ~5 s window that re-anchors on every backwards step, which is
+     * why the {@code min} beside it is the number that actually survives a read.
+     */
     private String describePlaybackRate() {
-        return videoPlaybackRateX100 < 0 ? "n/a"
-                : String.format(Locale.ROOT, "%.2fx", videoPlaybackRateX100 / 100.0);
+        return PlaybackRateReport.describe(videoPlaybackRateX100, videoPlaybackRateMinX100,
+                videoPlaybackRateMaxX100, videoPlaybackRateSamples);
     }
 
     // ------------------------------------------------------------------
@@ -4021,18 +4051,67 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     }
 
     /**
-     * Writes one diagnostics report. Never on the calling thread for the collecting part: the caller
-     * is either the watchdog's single {@code Timer} thread — whose job is to keep escalating, so it
-     * must not be made to wait on a capture — or {@code eo1-reboot}, which has a device to reboot.
+     * The main loop has stopped advancing and the next rung ends this process. Write down what it was
+     * doing before it stops, in the only two places that survive: a report file, and one line in the
+     * durable log.
+     *
+     * <p>This is the one caller that passes {@code await}, and the reason is the difference between a
+     * record and a rumour. Every other report road can leave its capture running on
+     * {@code eo1-diag-capture} because the process survives to rename the file; a
+     * {@code selfRestart()} two statements after this one returns does not, and a daemon thread dies
+     * with it mid-{@code write}. So the join is what makes the evidence exist — bounded by
+     * {@link DiagnosticsReport#CAPTURE_DEADLINE_MS}, and a capture that overruns is logged and
+     * abandoned rather than held against the restart. A frame that recovers slowly beats one that
+     * documents its own death perfectly and keeps displaying nothing.
+     *
+     * <p>The kernel's line is read here as well as in the report, because it is the one part of the
+     * snapshot that cannot hang: the stack dump inside the report needs
+     * {@link Thread#getAllStackTraces()}, whose suspend handshake with a wedged thread is the exact
+     * thing a wedge can refuse. A state character in {@code eo1-app.log} is therefore readable even on
+     * a frame whose report came out with no stacks in it at all — which is the case that would
+     * otherwise look indistinguishable from a capture that never ran.
+     */
+    @Override
+    public void captureMainThreadStall(long idleTicks) {
+        String kernel = ThreadDump.mainTaskLine(new File("/proc/self")).trim();
+        String reason = "main thread ran nothing for " + idleTicks + " tick(s) (~"
+                + (idleTicks * KioskWatchdog.TICK_MS / 1000L) + "s) — snapshot taken before the"
+                + " self-restart rung";
+        DiagnosticsReport.Result result =
+                captureDiagnostics(DiagnosticsReport.TRIGGER_STALL, reason, true);
+        StringBuilder line = new StringBuilder("main thread stalled after ")
+                .append(idleTicks).append(" unacked probes — ").append(kernel);
+        if (result == null) {
+            // Either a capture was already in flight or the worker never finished. Both mean there is
+            // no file to name, and the line above is all the record there will be — say so, because an
+            // operator reading this in six weeks cannot otherwise tell "no report" from "no wedge".
+            line.append(" | stall report: not written (see the capture line above it)");
+        } else if (result.ok) {
+            line.append(" | stall report: ").append(result.name);
+        } else {
+            line.append(" | stall report FAILED: ").append(result.message);
+        }
+        // One line, through the single write path into AppLogger, so it reaches /logs and
+        // files/eo1-app.log without duplicating either.
+        logWatchdogEvent(line.toString(), true);
+    }
+
+    /**
+     * Writes one diagnostics report. Never on the calling thread for the collecting part: collecting
+     * reads the framework, and every caller here is a thread whose job is to keep going — the
+     * watchdog's single {@code Timer} thread, or {@code eo1-reboot}, which has a device to reboot.
      *
      * <p>When {@code await} is set the caller joins for at most {@link
      * DiagnosticsReport#CAPTURE_DEADLINE_MS} and then proceeds regardless. That is the whole contract:
      * a report that cannot be written must never become the reason a frame does not recover, and the
      * absence is logged so an empty {@code /reports} page reads as "the capture hung", not as "there
-     * was nothing to say".
+     * was nothing to say". Which of the three nothings it was is in that log line, not in the return
+     * value — {@code null} means only "no outcome to name", because a skipped capture, an overrun
+     * capture whose worker is still alive, and a refused one are three sentences and one pointer.
      *
-     * @return the outcome, or {@code null} when nothing was captured (already in flight, or too soon
-     *         after the last manual capture)
+     * @return the outcome, or {@code null} when nothing can be claimed for this call: a capture was
+     *         already in flight, this one is too soon after the last manual capture, or {@code await}
+     *         was set and the worker had not finished by the deadline
      */
     private DiagnosticsReport.Result captureDiagnostics(final String trigger, final String reason,
                                                         boolean await) {
@@ -4311,39 +4390,28 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
 
     /**
      * Section 2: this process's own stacks. The one part of a report that turns "the main thread ran
-     * nothing for two ticks" into a place in the code, and it needs no framework to answer.
+     * nothing for two ticks" into a place in the code, and it needs no framework to answer — which is
+     * why it survives being called from the watchdog's {@code Timer} while the subject of the dump is
+     * the thread that is not running.
+     *
+     * <p>The ordering and the per-thread state are {@link ThreadDump}'s decision, not this method's:
+     * the whole rule is that the main thread comes first and says what state it is in, and a rule a
+     * report depends on has to be testable without a window.
+     */
+    /**
+     * Section 2: this process's own stacks.
+     *
+     * <p>The kernel's one-line answer goes <em>first</em>, for two reasons that are both about failure.
+     * {@link ThreadDump#render} needs {@link Thread#getAllStackTraces()}, whose suspend handshake with
+     * a wedged thread is precisely the thing that can hang — and {@code BudgetedWriter} truncates a
+     * section from the <em>end</em>, so evidence placed last is evidence a timeout or a full budget
+     * drops. Read first, the state character survives a stack dump that never finishes, which is the
+     * common case in the situation this section exists for.
      */
     private static String diagnosticsThreadDump() {
-        StringBuilder sb = new StringBuilder();
-        Map<Thread, StackTraceElement[]> traces = Thread.getAllStackTraces();
-        List<Thread> threads = new ArrayList<>(traces.keySet());
-        Collections.sort(threads, new Comparator<Thread>() {
-            @Override
-            public int compare(Thread a, Thread b) {
-                String an = a.getName() == null ? "" : a.getName();
-                String bn = b.getName() == null ? "" : b.getName();
-                return an.compareTo(bn);
-            }
-        });
-        for (Thread t : threads) {
-            StackTraceElement[] frames = traces.get(t);
-            sb.append('"').append(t.getName()).append('"')
-                    .append(t.isDaemon() ? " daemon" : "")
-                    .append(t.isAlive() ? "" : " (dead)")
-                    .append(" prio=").append(t.getPriority()).append('\n');
-            if (frames == null) {
-                sb.append("\t(no stack: the thread was not in one)\n");
-                continue;
-            }
-            int shown = Math.min(frames.length, DiagnosticsReport.THREAD_DUMP_MAX_FRAMES);
-            for (int i = 0; i < shown; i++) {
-                sb.append("\tat ").append(frames[i]).append('\n');
-            }
-            if (frames.length > shown) {
-                sb.append("\t... ").append(frames.length - shown).append(" more\n");
-            }
-        }
-        return sb.toString();
+        return ThreadDump.mainTaskLine(new File("/proc/self"))
+                + ThreadDump.render(Thread.getAllStackTraces(),
+                        DiagnosticsReport.THREAD_DUMP_MAX_FRAMES);
     }
 
     /**
@@ -4431,6 +4499,10 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         // loop is not advancing, and in that window nothing has probed it yet.
         if (kioskWatchdog != null) {
             o.addProperty("mainLoopAlive", kioskWatchdog.probeMisses() == 0);
+            // Read it as a pair with the miss count: a wedge the ladder has confirmed (probeMisses at
+            // the threshold) alongside 0 means the stall snapshot did not get taken, which is the one
+            // way to tell "nothing was stuck" from "something was, and there is no report of it".
+            o.addProperty("stallSnapshots", kioskWatchdog.stallSnapshots());
         }
         o.addProperty("mainLoopStallMs", Math.max(0L, System.currentTimeMillis() - mainLoopAckAtMs));
         o.addProperty("probeMisses", kioskWatchdog != null ? kioskWatchdog.probeMisses() : 0);
@@ -5028,7 +5100,16 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         videoPaintProduced = !controller.supportsPaintSignal();
         videoPaintRevealed = videoPaintProduced;
         if (!videoPaintProduced) {
+            // Where the media clock stood when this window opened, so a failure at the end of it can say
+            // whether the decoder was producing frames nobody composited. -1 before `prepare` answers,
+            // which RenderSilentVerdict reads as "no alternative explanation", not as "advanced".
+            // Read only when the poll is actually armed: an engine that cannot fail this check has no
+            // use for the value, and this method runs on the UI thread, where every synchronous player
+            // read added in this pass is one more candidate for the block Step 1 exists to find.
+            videoPaintPositionAtArmMs = activePositionMs();
             scheduleVideoPaintCheck();
+        } else {
+            videoPaintPositionAtArmMs = -1;
         }
     }
 
@@ -5101,6 +5182,13 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         // still holding the photo — so the surface would come back INVISIBLE, compose nothing, and the
         // deadline would spend itself on our own visibility bookkeeping rather than on the clip.
         videoPlayer.setVisibility(View.VISIBLE);
+        // Re-anchor the clock comparison beside the re-based deadline, not before it: what
+        // RenderSilentVerdict asks is whether the media clock moved <em>during the window being
+        // counted</em>, and the parked interval is by definition not part of it. A clip that played for
+        // eight minutes of quiet hours would otherwise resume with a 480 000 ms "advance" and be judged
+        // a stalled consumer rather than what it is — and the frame's position during the dark is not
+        // evidence about whether this draw pass was able to run.
+        videoPaintPositionAtArmMs = activePositionMs();
         scheduleVideoPaintCheck();
     }
 
@@ -5163,9 +5251,15 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         // activePositionMs, not the player directly: this check fires precisely when a player never
         // reached a usable state, and getCurrentPosition() throws in exactly that state — an exception
         // here would reach the global handler and restart the process over a diagnostic line.
+        // One read, named: the same value appears in the failure line and in the verdict below, and a
+        // second call could answer differently from the first on a player being torn down.
+        final int positionNowMs = activePositionMs();
+        final RenderSilentVerdict.Decision verdict = RenderSilentVerdict.decide(
+                stage == DisplayStage.FALLBACK, videoPaintPositionAtArmMs, positionNowMs);
         noteDisplayFailure(assetId, "no frame within " + VIDEO_PAINT_TIMEOUT_MS / 1000L
-                + "s stage=" + stage + " pos=" + activePositionMs()
-                + " on " + (file != null ? file.getName() : "?"));
+                + "s stage=" + stage + " pos=" + positionNowMs
+                + " on " + (file != null ? file.getName() : "?")
+                + " — " + RenderSilentVerdict.explain(verdict, videoPaintPositionAtArmMs, positionNowMs));
         cancelVideoPaintWatchdog();
         if (activityReference == null || activityReference.get() == null) {
             return;
@@ -5174,15 +5268,31 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         // mode where nothing has put a pixel on the panel, so leaving the choice to the rung below could
         // mean a black screen for the rest of the interval even if the next source never arrives.
         restoreImageViewAfterVideoFailure();
-        if (stage == DisplayStage.FALLBACK) {
+        if (verdict != RenderSilentVerdict.Decision.DESCEND) {
             // The ladder has run out on a clip that was never *refused* — every rung accepted it and
-            // rendered nothing. That is not a verdict on the file, so it is not tagged: the asset is
-            // remembered as render-silent for this process and shown as its still preview instead.
+            // rendered nothing. That is not a verdict on the file, so it is not tagged. Whether it is a
+            // verdict on the file AT ALL is the question RenderSilentVerdict answers, and the two
+            // answers differ only in whether this asset is remembered.
             MainActivity target = activityReference.get();
-            if (target != null && mediaManager != null) {
-                mediaManager.noteRenderSilent(assetId);
-                mediaManager.showRenderSilentStill(target, assetId);
+            if (target == null || mediaManager == null) {
+                return;
             }
+            if (verdict == RenderSilentVerdict.Decision.MARK_RENDER_SILENT) {
+                mediaManager.noteRenderSilent(assetId);
+            } else {
+                // A media clock that moved while no buffer reached the screen says the file produced
+                // frames and this frame's draw pass did not take them. Showing the still is the right
+                // thing for the wall right now; recording it as a property of the asset would retire
+                // every clip in the library for the length of one wedge, which is the mistake this
+                // branch existed to make impossible.
+                Log.w(TAG, "render-silent verdict withheld for " + assetId
+                        + ": media clock advanced during the paint window");
+                debugInformationProvided(new DebugInformation("video",
+                        "consumer stalled, not silent: " + (file != null ? file.getName() : assetId)
+                                + " produced " + positionNowMs + "ms of timeline with no composited frame"
+                                + " — still shown for this cycle only"));
+            }
+            mediaManager.showRenderSilentStill(target, assetId);
             return;
         }
         // Earlier rungs descend exactly as an error would, so a clip that silently paints nothing

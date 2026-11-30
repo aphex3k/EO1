@@ -60,6 +60,13 @@ public class KioskWatchdogTest {
         long progressToken = 0;
         boolean autoRebootEnabled;
         final List<String> captures = new ArrayList<>();
+        /**
+         * Stall snapshots, and how many restarts had already happened when each was taken. That second
+         * number is the ordering proof: a capture that runs <em>after</em> {@code selfRestart()} records
+         * a process that was already on its way out, which is the whole defect these cases exist for.
+         */
+        final List<String> stalls = new ArrayList<>();
+        RuntimeException throwOnStall;
 
         final List<String> actions = new ArrayList<>();
         final List<String> events = new ArrayList<>();
@@ -179,6 +186,25 @@ public class KioskWatchdogTest {
         @Override
         public void captureDiagnostics(String reason) {
             captures.add(reason);
+        }
+
+        /**
+         * Also kept out of {@link #actions}, but it records how many restarts had already been done when
+         * it ran: the ordering is the product rule here, not an implementation detail, and a capture
+         * posted after the exit is a capture that writes nothing.
+         */
+        @Override
+        public void captureMainThreadStall(long idleTicks) {
+            if (throwOnStall != null) {
+                throw throwOnStall;
+            }
+            int restarts = 0;
+            for (String a : actions) {
+                if ("selfRestart".equals(a)) {
+                    restarts++;
+                }
+            }
+            stalls.add("stall(" + idleTicks + ") afterRestarts=" + restarts);
         }
 
         @Override
@@ -559,6 +585,76 @@ public class KioskWatchdogTest {
 
         tickTogether(MINUTE, 10);
         assertEquals(2, count("selfRestart"));
+    }
+
+    /**
+     * The EO1 of 2026-11-29: two {@code main thread ran nothing for 2 ticks in a row — restarting app
+     * process} lines in one half of the durable log, and no record of what the thread was doing. The
+     * restart destroys the evidence, so the ladder has to write it down first — and on this board
+     * there is no adb to settle it afterwards.
+     */
+    @Test
+    public void aStalledMainThreadIsSnapshottedBeforeItIsRestarted() {
+        host.mainLoopAlive = false;
+        watchdog.tick();
+        assertEquals("one unacked probe is not proof, and an episode is not yet named",
+                0, host.stalls.size());
+
+        watchdog.tick();
+        assertEquals(1, host.stalls.size());
+        assertEquals("a snapshot taken after the exit is a snapshot that writes no file",
+                "stall(2) afterRestarts=0", host.stalls.get(0));
+        assertEquals(1, count("selfRestart"));
+        // The counter /state publishes. It counts snapshots attempted, not reports succeeded, and that
+        // is deliberate: a frame whose capture hung must still answer "yes, one was tried", because the
+        // alternative is a field that reads as "no wedge happened" in exactly the case it names.
+        assertEquals(1, watchdog.stallSnapshots());
+    }
+
+    @Test
+    public void oneStallEpisodeProducesExactlyOneSnapshot() {
+        host.mainLoopAlive = false;
+        tickTogether(MINUTE, 6);
+        assertEquals("an hour-long wedge is one episode; sixty copies of the same stack would evict "
+                + "the earlier evidence through retention", 1, host.stalls.size());
+        assertTrue("the ladder still restarts on its own cooldown", count("selfRestart") > 0);
+    }
+
+    @Test
+    public void aWedgeThatReturnsAfterARecoveryIsSnapshottedAgain() {
+        host.mainLoopAlive = false;
+        tickTogether(MINUTE, 3);
+        assertEquals(1, host.stalls.size());
+
+        host.mainLoopAlive = true;
+        tickTogether(MINUTE, 2);
+        assertEquals("a loop that answered ended the episode", 1, host.stalls.size());
+
+        host.mainLoopAlive = false;
+        tickTogether(MINUTE, 3);
+        assertEquals("the next wedge is its own episode, and the restart above means this one is a"
+                + " different process's evidence", 2, host.stalls.size());
+    }
+
+    @Test
+    public void aFrameBehindADialogIsNotSnapshotted() {
+        // paused means the loop is legitimately idle, so no rung may fire — and a report written for a
+        // frame that is merely in front of a dialog would be a wedge claim the frame cannot support.
+        host.mainLoopAlive = false;
+        host.paused = true;
+        tickTogether(MINUTE, 4);
+        assertEquals(0, host.stalls.size());
+        assertEquals("and the field /state prints says so too", 0, watchdog.stallSnapshots());
+        assertEquals(0, count("selfRestart"));
+    }
+
+    @Test
+    public void aSnapshotThatThrowsCannotSwallowTheRestart() {
+        host.throwOnStall = new RuntimeException("capture blew up");
+        host.mainLoopAlive = false;
+        tickTogether(MINUTE, 2);
+        assertEquals("a log line must never be able to decide an outcome — here the outcome is the"
+                + " recovery itself", 1, count("selfRestart"));
     }
 
     @Test

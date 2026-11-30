@@ -100,8 +100,14 @@ public class DiagnosticsReportTest {
 
     @Test
     public void newNameIsFixedWidthAndRoundTripsForEveryTrigger() {
+        // Keep this list in step with the constants. The test cannot read them reflectively — Java
+        // gives no way to enumerate a class's String fields — so a fifth token added to
+        // DiagnosticsReport joins this array in the same edit, or a report written by the new road
+        // silently names itself `manual`: newName's fallback is not an error, which is what makes an
+        // unregistered trigger a mislabelled file rather than a failing build.
         for (String trigger : new String[]{DiagnosticsReport.TRIGGER_MANUAL,
-                DiagnosticsReport.TRIGGER_REBOOT, DiagnosticsReport.TRIGGER_EXHAUSTED}) {
+                DiagnosticsReport.TRIGGER_REBOOT, DiagnosticsReport.TRIGGER_EXHAUSTED,
+                DiagnosticsReport.TRIGGER_STALL}) {
             String n = DiagnosticsReport.newName(NAME_EPOCH, 7, trigger, 20103);
             assertTrue(trigger, n.equals("report-1700000000000-007-" + trigger + "-20103.txt"));
             assertTrue("generated name must pass the shared name guard",

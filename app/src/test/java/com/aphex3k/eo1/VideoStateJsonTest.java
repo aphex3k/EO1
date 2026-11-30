@@ -298,6 +298,16 @@ public class VideoStateJsonTest {
         assertTrue(video.has("codec"));
         assertFalse("TsPlayer-internal counters stay debug-only", video.has("errors"));
         assertFalse(video.has("loopPerf"));
+        // The rate is not debug-only, and that is the whole point of this assertion pair. A lap that
+        // spends wall time without spending media happens on shipped builds; a release frame that hides
+        // its minimum is mute on the one measurement that separates a decoder at its ceiling from a
+        // consumer that stopped draining (AGENTS.md's 6 s of wall for 255 ms of media was read out of a
+        // sampler that held the number and printed none of it). Still clip-scoped, per the photo above.
+        assertTrue("a shipped frame still answers how fast its clip's clock ran",
+                video.has("playbackRateX100"));
+        assertTrue(video.has("playbackRateMinX100"));
+        assertTrue(video.has("playbackRateMaxX100"));
+        assertTrue(video.has("playbackRateSamples"));
     }
 
     /**

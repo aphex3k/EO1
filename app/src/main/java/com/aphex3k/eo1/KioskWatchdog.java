@@ -164,6 +164,26 @@ public final class KioskWatchdog {
         /** Ask the main thread to ack; the acknowledgement advances the progress token. */
         void postProbe();
 
+        /**
+         * Write the record of a main loop that has stopped advancing, <em>before</em> anything restarts
+         * the process.
+         *
+         * <p>The watchdog can prove this condition and, on its own, cannot explain it: {@code probeMisses}
+         * says the main thread ran nothing for N whole minutes, and the rung that follows is
+         * {@link #selfRestart()}, which destroys the stack it was stuck on. Measured on an EO1 on
+         * 2026-11-29 (release 2.1.3.20, {@code files/eo1-app.log}): two
+         * {@code main thread ran nothing for 2 ticks in a row — restarting app process} lines, with
+         * {@code crash.sources} answering {@code logcat=empty, anr=empty, dropbox=unavailable} and
+         * {@code diagnostics.store.count} still 0. A frame that kills itself to recover from a wedge it
+         * cannot name leaves the next operator the same mystery, and on this board there is no adb to
+         * settle it — so the answer has to come out of the app.
+         *
+         * <p>The host must run the capture to completion, or to its deadline, whichever comes first:
+         * the difference between a stall report and nothing is whether the write finished before the
+         * exit. It is never allowed to block the ladder beyond that deadline.
+         */
+        void captureMainThreadStall(long idleTicks);
+
         /** Whether the user has allowed the last-resort device reboot. */
         boolean autoRebootEnabled();
 
@@ -211,6 +231,25 @@ public final class KioskWatchdog {
     private boolean rebootBlocked = false;
     /** Consecutive ticks in which the main thread advanced nothing. */
     private int probeMisses = 0;
+    /**
+     * Whether this stall episode has already had a snapshot taken.
+     *
+     * <p>One per episode, not one per tick: a wedge that lasts an hour would otherwise write sixty
+     * reports, and the store's retention would evict the earlier evidence to keep copies of the same
+     * stack. Cleared the moment the loop is seen to advance again, so the next wedge is recorded on its
+     * own merits — including a wedge that comes back after a {@link #selfRestart()}, which is exactly
+     * the case that makes a second capture worth having.
+     */
+    private boolean stallRecorded = false;
+    /**
+     * Stall snapshots taken by this process, for {@code /state}.
+     *
+     * <p>{@code mainLoopStallMs} large and {@code stallSnapshots: 0} is the one pairing that says "the
+     * ladder found a wedge and could not write it up" — as against "there was never a wedge to write".
+     * Without it the question can only be answered by listing {@code /reports}, from a frame that is
+     * currently unable to answer quickly, which is when an operator is reading this field.
+     */
+    private volatile int stallSnapshots = 0;
     /** Progress token seen at the last check; baselined by {@link #KioskWatchdog(Host)}. */
     private long lastProgressToken = -1L;
     /**
@@ -269,6 +308,7 @@ public final class KioskWatchdog {
     public synchronized void start() {
         stop();
         probeMisses = 0;
+        stallRecorded = false;
         // Baseline the progress counter and put a probe in flight now, so the first tick has a
         // real interval of main-thread work to compare against instead of an empty queue.
         lastProgressToken = host.mainLoopProgressToken();
@@ -455,6 +495,31 @@ public final class KioskWatchdog {
         // for a healthy frame from the log alone.
         if (paused) {
             return;
+        }
+
+        // The evidence goes down before the rung does. This is the only place in the ladder that knows
+        // a wedge is happening and still has a process in which to describe it — every report path
+        // below this point either posts to the thread that is stuck (so it queues, and is destroyed at
+        // the exit) or runs after {@link #selfRestart()} has already decided to leave.
+        //
+        // Set the flag before the call, and swallow anything it throws: a capture that fails must not
+        // become a restart that never happens, and a capture that throws mid-write leaves a truncated
+        // report, which is still more than this branch produced before. Both are the same rule AGENTS.md
+        // states for the update manager — a log line must never be able to decide an outcome — applied to
+        // the one line in this class that is expensive enough to be worth worrying about.
+        if (!mainLoopDead) {
+            stallRecorded = false;
+        } else if (!stallRecorded) {
+            stallRecorded = true;
+            stallSnapshots++;
+            try {
+                host.captureMainThreadStall(probeMisses);
+            } catch (Throwable t) {
+                try {
+                    host.logWatchdogEvent("stall snapshot failed: " + t, true);
+                } catch (Throwable ignored) {
+                }
+            }
         }
 
         // A wedged main thread outranks the age ladder: every lower rung posts work to the UI
@@ -675,6 +740,14 @@ public final class KioskWatchdog {
     /** Consecutive ticks the main thread has failed to ack; the restart rung needs two. */
     public int probeMisses() {
         return probeMisses;
+    }
+
+    /**
+     * Stall snapshots this process has taken. Read it beside {@link #probeMisses()}: a live wedge with
+     * a zero count is a wedge whose evidence did not get written.
+     */
+    public int stallSnapshots() {
+        return stallSnapshots;
     }
 
     public int ticks() {

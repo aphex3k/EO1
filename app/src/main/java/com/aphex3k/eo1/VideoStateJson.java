@@ -299,12 +299,18 @@ public final class VideoStateJson {
         // timeline advances while its photograph is still visible produces real rate samples, and printing
         // them beside `showing: image` would quote a video's rate as the frame's. `tsFallbacks` beside them
         // is genuinely a frame fact — a cumulative counter of engine handovers this process has made.
-        if (frame.debugBuild) {
-            video.addProperty("playbackRateX100", frame.playbackRateX100);
-            video.addProperty("playbackRateMinX100", frame.playbackRateMinX100);
-            video.addProperty("playbackRateMaxX100", frame.playbackRateMaxX100);
-            video.addProperty("playbackRateSamples", frame.playbackRateSamples);
-        }
+        // Deliberately NOT behind frame.debugBuild, on the same reasoning that put frameGap* outside it:
+        // the fault these name — a lap that spends wall time without spending media — happens on shipped
+        // builds, and a release build that prints only the freshest window and hides its minimum is mute on
+        // the one measurement that distinguishes a decoder at its ceiling from a consumer that stopped
+        // draining. AGENTS.md records an EO2 lap that ran ~6 s of wall for 255 ms of media while every
+        // field around it looked normal; the minimum was already in the sampler's memory and reached no
+        // surface. Still clip-scoped, and still only for a video: these are one player's timeline over one
+        // attempt, so printing them beside `showing: image` would quote a video's rate as the frame's.
+        video.addProperty("playbackRateX100", frame.playbackRateX100);
+        video.addProperty("playbackRateMinX100", frame.playbackRateMinX100);
+        video.addProperty("playbackRateMaxX100", frame.playbackRateMaxX100);
+        video.addProperty("playbackRateSamples", frame.playbackRateSamples);
 
         addDebugFrameFields(video, frame);
 
@@ -343,7 +349,8 @@ public final class VideoStateJson {
     /**
      * Debug-only facts about the frame itself, true whatever the panel holds.
      *
-     * <p>{@code playbackRate*} deliberately is not here. Those are derived from one player's position over
+     * <p>{@code playbackRate*} deliberately is not here, and is not gated either: they are emitted on
+     * every build, but only from the clip path. Those fields are derived from one player's position over
      * one attempt and reset when the attempt resets, which makes them a measurement of a display rather
      * than a capability of the machine — emitted from here they would appear beside {@code showing: image}
      * for a clip whose timeline advanced while its photograph stayed visible. {@code tsFallbacks} does
