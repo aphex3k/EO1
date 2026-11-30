@@ -5279,19 +5279,18 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             }
             if (verdict == RenderSilentVerdict.Decision.MARK_RENDER_SILENT) {
                 mediaManager.noteRenderSilent(assetId);
-            } else {
-                // A media clock that moved while no buffer reached the screen says the file produced
-                // frames and this frame's draw pass did not take them. Showing the still is the right
-                // thing for the wall right now; recording it as a property of the asset would retire
-                // every clip in the library for the length of one wedge, which is the mistake this
-                // branch existed to make impossible.
-                Log.w(TAG, "render-silent verdict withheld for " + assetId
-                        + ": media clock advanced during the paint window");
-                debugInformationProvided(new DebugInformation("video",
-                        "consumer stalled, not silent: " + (file != null ? file.getName() : assetId)
-                                + " produced " + positionNowMs + "ms of timeline with no composited frame"
-                                + " — still shown for this cycle only"));
             }
+            // Both verdicts say what they decided and on what evidence in the one sentence already
+            // written above, through noteDisplayFailure — and nothing is added here, because a row
+            // under the "video" key could not be shown whatever it said. "video" is in
+            // DebugBoard.VIDEO_SCOPED, which renders only while that asset is up AS A VIDEO, and the
+            // panel at this point holds a photograph: restoreImageViewAfterVideoFailure() has just
+            // uncovered the still, so an attributed row would be filtered out by the same rule that
+            // retires a clip's coded size and bitrate when the server's preview replaces it. That is
+            // the rule working, not a gap in it — and it is why displayFailure is frame-scoped with
+            // the asset named inside its text. An earlier revision of this branch added a "video" row
+            // here as well; it reached the durable log and never the board, which is a duplicate that
+            // reads like a report.
             mediaManager.showRenderSilentStill(target, assetId);
             return;
         }

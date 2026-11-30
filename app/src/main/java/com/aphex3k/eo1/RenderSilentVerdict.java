@@ -60,15 +60,42 @@ public final class RenderSilentVerdict {
             case DESCEND:
                 return "descending one rung";
             case STILL_WITHOUT_VERDICT:
-                return "media clock advanced " + positionAtArmMs + " -> " + positionNowMs
-                        + "ms with no composited frame: a stalled consumer, not a silent file"
-                        + " — showing the still for this cycle only, nothing remembered";
+                return "media clock advanced " + position(positionAtArmMs) + " -> "
+                        + position(positionNowMs) + " with no composited frame: a stalled consumer,"
+                        + " not a silent file — showing the still for this cycle only, nothing remembered";
             case MARK_RENDER_SILENT:
             default:
-                return "media clock at " + (positionNowMs < 0 ? "unreadable" : Long.toString(positionNowMs))
-                        + "ms (was " + (positionAtArmMs < 0 ? "unreadable" : Long.toString(positionAtArmMs))
-                        + "ms) across the whole window: nothing was produced to draw"
+                // Worded as what was observed, never as what is true of the file: this branch is also
+                // the one a backwards step and an unreadable clock land in, and neither of those shows
+                // that nothing was produced — they show that no advance could be seen. The verdict is
+                // still taken (that is the conservative direction this class documents), and the
+                // sentence says which of the three kinds of evidence it rests on.
+                return "media clock at " + position(positionNowMs) + " (was "
+                        + position(positionAtArmMs) + ") across the whole window: " + whyNoAdvance(
+                        positionAtArmMs, positionNowMs)
                         + " — remembered as render-silent for this process";
         }
+    }
+
+    /** Why the clock ruled nothing out — named by which reading failed, since they fail differently. */
+    private static String whyNoAdvance(int positionAtArmMs, int positionNowMs) {
+        if (positionAtArmMs < 0) {
+            // The window opened on a player that would not answer — pre-prepare, or a torn-down one.
+            // Nothing about movement is knowable, which is not the same as knowing it did not move.
+            return "the clock could not be read when the window opened, so movement was unmeasurable";
+        }
+        if (positionNowMs < 0) {
+            return "the player stopped answering the position read, so nothing further is known";
+        }
+        if (positionNowMs < positionAtArmMs) {
+            return "the position stepped backwards, which is a rewind rather than a pipeline that"
+                    + " produced nothing";
+        }
+        return "no forward advance was observed";
+    }
+
+    /** A position, in milliseconds, or the reason there is not one. */
+    private static String position(int positionMs) {
+        return positionMs < 0 ? "unreadable" : positionMs + "ms";
     }
 }
