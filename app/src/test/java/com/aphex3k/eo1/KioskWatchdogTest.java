@@ -636,6 +636,38 @@ public class KioskWatchdogTest {
                 + " different process's evidence", 2, host.stalls.size());
     }
 
+    /**
+     * The episode bookkeeping and the capture live on opposite sides of the {@code paused} return, on
+     * purpose: a report must not be written for a loop that is merely behind a dialog, and an episode
+     * must still be <em>closed</em> when its wedge is seen to have ended, dialog or no dialog. Put the
+     * clear next to the capture and a recovery during a paused stretch leaves the previous episode open
+     * — so the wedge that arrives when the dialog closes takes the restart rung with no snapshot of its
+     * own, which is the case the one-per-episode rule exists to serve. Found reviewing #131.
+     */
+    @Test
+    public void aWedgeThatRecoversAndReturnsDuringAPauseStillGetsItsSnapshot() {
+        host.mainLoopAlive = false;
+        tickTogether(MINUTE, 2);
+        assertEquals(1, host.stalls.size());
+
+        // The loop answers again — while a dialog is in front, so nothing may be reported.
+        host.paused = true;
+        host.mainLoopAlive = true;
+        tickTogether(MINUTE, 1);
+        assertEquals(0, watchdog.probeMisses());
+        assertEquals(1, host.stalls.size());
+
+        // And wedges again, still behind the dialog.
+        host.mainLoopAlive = false;
+        tickTogether(MINUTE, 3);
+        assertEquals("paused is not a wedge", 1, host.stalls.size());
+
+        host.paused = false;
+        tickTogether(MINUTE, 1);
+        assertEquals("the new episode is its own, and this one had no report until now",
+                2, host.stalls.size());
+    }
+
     @Test
     public void aFrameBehindADialogIsNotSnapshotted() {
         // paused means the loop is legitimately idle, so no rung may fire — and a report written for a

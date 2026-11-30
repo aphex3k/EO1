@@ -236,9 +236,12 @@ public final class KioskWatchdog {
      *
      * <p>One per episode, not one per tick: a wedge that lasts an hour would otherwise write sixty
      * reports, and the store's retention would evict the earlier evidence to keep copies of the same
-     * stack. Cleared the moment the loop is seen to advance again, so the next wedge is recorded on its
-     * own merits — including a wedge that comes back after a {@link #selfRestart()}, which is exactly
-     * the case that makes a second capture worth having.
+     * stack. Cleared the moment the loop is seen to advance again, in {@link #evaluate} where that
+     * signal is computed and <em>not</em> beside the capture — the capture sits behind the {@code paused}
+     * return and this cannot, or a wedge that recovered while a dialog was in front would leave the
+     * episode open and the next one would take the restart rung unrecorded. So the next wedge is
+     * recorded on its own merits, including one that comes back after a {@link #selfRestart()}, which
+     * is exactly the case that makes a second capture worth having.
      */
     private boolean stallRecorded = false;
     /**
@@ -463,6 +466,16 @@ public final class KioskWatchdog {
         }
         lastProgressToken = token;
         boolean mainLoopDead = probeMisses >= MAIN_LOOP_DEAD_TICKS;
+        // Which episode we are in is settled here, at the signal, and NOT beside the capture below —
+        // because the capture sits behind the `paused` return and this may not. A clear that lives after
+        // that return cannot run while a dialog is in front, so a loop that recovered during a paused
+        // stretch would leave the previous episode open, and the next wedge — which may arrive the
+        // moment the dialog closes — would take the restart rung with no snapshot of its own. That is
+        // the one-per-episode rule defeated in the case it exists for, and it is the difference between
+        // a wedge that was never seen and one that was seen while the app could not say so. (#131)
+        if (!mainLoopDead) {
+            stallRecorded = false;
+        }
         int wanted = requiredLevel(stale, host.intervalMs());
         if (emptyPool && wanted > LEVEL_RECOVER_PLAYBACK) {
             // Nothing in the pool, and no network being waited for. The panel cannot change, and no
@@ -502,14 +515,16 @@ public final class KioskWatchdog {
         // below this point either posts to the thread that is stuck (so it queues, and is destroyed at
         // the exit) or runs after {@link #selfRestart()} has already decided to leave.
         //
+        // Only the capture is below the `paused` return, never the episode bookkeeping above: a
+        // legitimately idle loop must not produce a wedge report, and a report the frame can support
+        // still has to be taken when the loop is proven stuck again after the dialog goes away.
+        //
         // Set the flag before the call, and swallow anything it throws: a capture that fails must not
         // become a restart that never happens, and a capture that throws mid-write leaves a truncated
         // report, which is still more than this branch produced before. Both are the same rule AGENTS.md
         // states for the update manager — a log line must never be able to decide an outcome — applied to
         // the one line in this class that is expensive enough to be worth worrying about.
-        if (!mainLoopDead) {
-            stallRecorded = false;
-        } else if (!stallRecorded) {
+        if (mainLoopDead && !stallRecorded) {
             stallRecorded = true;
             stallSnapshots++;
             try {
