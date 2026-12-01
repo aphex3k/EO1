@@ -100,6 +100,14 @@ public final class DiagnosticsReport {
     public static final String TRIGGER_MANUAL = "manual";
     public static final String TRIGGER_REBOOT = "reboot";
     public static final String TRIGGER_EXHAUSTED = "exhausted";
+    /**
+     * The watchdog's own main-loop probe stopped advancing, which is the one wedge whose evidence dies
+     * with the process: the rung that follows it is {@code selfRestart()}, and a capture that was still
+     * running when {@code System.exit} landed leaves nothing. So this token names the road, not the
+     * command — the report is written with {@code await} set precisely so the thread dump exists before
+     * the kill.
+     */
+    public static final String TRIGGER_STALL = "mainloop";
 
     static final String FORMAT_TAG = "eo1-diag/1";
 
@@ -177,8 +185,11 @@ public final class DiagnosticsReport {
      * <p>{@code trigger} sits in a slot the parser finds by counting hyphens, exactly as
      * {@code CrashStore} does for {@code kind}: a token containing one would shift the version code
      * into the trigger's place and silently make every listing report {@code versionCode 0}, which
-     * is the field that picks the mapping file. The three tokens are therefore compile-time
-     * constants, and {@link #isTrigger} is what a caller with a string from elsewhere must pass.
+     * is the field that picks the mapping file. The tokens are therefore compile-time constants, and
+     * {@link #isTrigger} is what a caller with a string from elsewhere must pass — and what
+     * {@link #newName} silently rewrites to {@code manual} when it does not recognise one, which is
+     * how a new trigger becomes a mislabelled report rather than a failure if it is added here and
+     * forgotten below.
      */
     public static String newName(long epochMillis, int seq, String trigger, int versionCode) {
         return PREFIX
@@ -189,9 +200,10 @@ public final class DiagnosticsReport {
                 + SUFFIX;
     }
 
-    /** Whether {@code s} is one of the three name-safe trigger tokens. */
+    /** Whether {@code s} is one of the name-safe trigger tokens. Keep in step with the constants above. */
     public static boolean isTrigger(String s) {
-        return TRIGGER_MANUAL.equals(s) || TRIGGER_REBOOT.equals(s) || TRIGGER_EXHAUSTED.equals(s);
+        return TRIGGER_MANUAL.equals(s) || TRIGGER_REBOOT.equals(s) || TRIGGER_EXHAUSTED.equals(s)
+                || TRIGGER_STALL.equals(s);
     }
 
     private static String pad(String s, int width) {

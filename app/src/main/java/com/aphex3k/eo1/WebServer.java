@@ -1997,7 +1997,8 @@ public class WebServer {
         }
         if (reports.length == 0) {
             sb.append("<p>no diagnostics reports stored. The frame writes one when the kiosk watchdog")
-                    .append(" reaches its reboot rung (whether or not the reboot was allowed) and when")
+                    .append(" reaches its reboot rung (whether or not the reboot was allowed), when its main")
+                    .append(" thread stops running, and when")
                     .append(" the button on the <a href=\"/\">landing page</a> is pressed. Reports are")
                     .append(" kept for 30 days, or until the store passes 8 MB or 40 files, and the")
                     .append(" newest non-manual one is always kept.</p>");
@@ -2006,7 +2007,9 @@ public class WebServer {
         sb.append("<p>").append(reports.length)
                 .append(" report(s). A <code>-reboot-</code> name means the frame was about to reboot")
                 .append(" itself; <code>-exhausted-</code> means it reached that rung and was not")
-                .append(" allowed to, or adbd refused; <code>-manual-</code> means someone asked.")
+                .append(" allowed to, or adbd refused; <code>-mainloop-</code> means the main thread")
+                .append(" stopped running and was written up <em>before</em> the recovery that would")
+                .append(" have destroyed the evidence; <code>-manual-</code> means someone asked.")
                 .append("</p>");
         sb.append("<table><tr><th>When</th><th>Trigger</th><th>Reason</th><th>Size</th>")
                 .append("<th>Build</th><th></th><th></th></tr>");
