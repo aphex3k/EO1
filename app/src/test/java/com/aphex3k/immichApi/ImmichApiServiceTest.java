@@ -461,9 +461,10 @@ public class ImmichApiServiceTest {
      * the whole distinction hangs on that one superclass edge.
      *
      * <p>This classifier and {@code loginUnavailable} are package-visible rather than private for one
-     * reason: their truth table cannot be a test method in this class, because the {@code @Before}
-     * that consults them is what decides whether every method here runs at all. A sibling in this
-     * package can assert them directly; nothing can from inside this file.
+     * reason: their truth tables cannot be test methods in this class, because the {@code @Before}
+     * that consults them is what decides whether every method here runs at all — they would skip along
+     * with everything else the moment the upstream declined. {@link ImmichLoginClassificationTest}
+     * holds them instead, including the superclass edge this whole boundary hangs on.
      */
     static boolean unreachable(java.io.IOException failure) {
         return failure instanceof java.net.UnknownHostException
