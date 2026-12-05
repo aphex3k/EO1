@@ -204,14 +204,23 @@ public class ImmichApiServiceTest {
                 // problem" — into eight skips and exit 0, where before this file's change it was
                 // eight failures. Failing is the whole point of the branch.
                 //
-                // Also outside the outage set, and so still failing: the three auth exceptions
-                // token() declares (AuthenticationFailed, AuthenticationUnavailable,
-                // InvalidCredentials), which extend Exception rather than IOException and never
-                // reach this catch, and any IOException this catch cannot name — which is latched in
-                // loginFailure so the remaining seven tests repeat it instead of reporting the
-                // session store's cooldown.
+                // Anything else this catch cannot name is latched below and fails, rather than being
+                // written off as the service being down.
                 loginFailure = failure;
                 throw failure;
+            }
+            catch (Exception authVerdict) {
+                // The three auth exceptions token() declares (AuthenticationFailed,
+                // AuthenticationUnavailable, InvalidCredentials) extend Exception rather than
+                // IOException, so they land here. Latching them is the point of this clause:
+                // loginLocked has already armed the session's 60-second cooldown on the way out, so an
+                // un-latched second test re-asks and is refused by the cooldown guard — which would
+                // publish "Immich login is cooling down after a failed attempt" as the headline of a
+                // verdict about these credentials, the same mask this class exists to prevent,
+                // arriving through a different door. A verdict about the answer stays in front of all
+                // eight tests instead.
+                loginFailure = authVerdict;
+                throw authVerdict;
             }
 
             Response<ImmichApiMetadataSearchResponse> response = apiService.getAllAssets(
