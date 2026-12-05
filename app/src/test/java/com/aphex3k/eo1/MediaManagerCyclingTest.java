@@ -1824,6 +1824,36 @@ public class MediaManagerCyclingTest {
         assertFalse("the second in-flight part outlived a deletion of its cache name", second.exists());
     }
 
+    /**
+     * A failure-path unlink is about the bytes this attempt wrote, and nothing else. Once the sidecar names
+     * another digest the ownership of that name has moved, and an unlink keyed only on the name is how a
+     * sibling attempt ends up handing the display path a {@code File} that no longer exists.
+     *
+     * <p>The third case is the one that keeps the guard from becoming a way for bad bytes to stay cached: no
+     * sidecar means no proof either way, and no-proof deletes.
+     */
+    @Test
+    public void aFailurePathDoesNotDeleteBytesAnotherAttemptNowOwns() throws Exception {
+        File cacheDir = tmp.newFolder("cache");
+        File cached = new File(cacheDir, "01234567-89ab-cdef-0123-456789aaaa08.jpg");
+        Files.write(cached.toPath(), "somebody else's bytes".getBytes(StandardCharsets.UTF_8));
+        MediaIntegrity.writeSidecar(cached, "deadbeef");
+
+        assertFalse("the sidecar names another attempt's digest",
+                MediaManager.cacheStillOurs(cached, new byte[]{1, 2, 3}));
+        assertTrue("a refusal must not have removed the file it was refusing about", cached.isFile());
+
+        byte[] ours = MediaIntegrity.sha1Of(cached);
+        MediaIntegrity.writeSidecar(cached, MediaIntegrity.toHex(ours));
+        assertTrue("our own digest under the same name is still ours to remove",
+                MediaManager.cacheStillOurs(cached, ours));
+
+        File untracked = new File(cacheDir, "01234567-89ab-cdef-0123-456789bbbb09.jpg");
+        Files.write(untracked.toPath(), "no sidecar".getBytes(StandardCharsets.UTF_8));
+        assertTrue("an untracked file stays removable, or an incompatible original would never leave",
+                MediaManager.cacheStillOurs(untracked, new byte[]{9}));
+    }
+
     /** Minimal ISO 14496-12 ftyp box with major brand {@code heic} (16 bytes). */
     private static byte[] heicFtypBytes() {        byte[] b = new byte[16];
         b[3] = 16; // big-endian box size 0x00000010

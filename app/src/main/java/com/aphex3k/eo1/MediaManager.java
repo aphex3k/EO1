@@ -1705,7 +1705,12 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                         if (reason != null) {
                             Log.w(TAG, "acquireRemoteFile: " + cacheFile.getName() + " is " + reason
                                     + "; discarding it and falling back for " + asset.key());
-                            deleteCachedFile(cacheFile);
+                            // Only ours: a sibling attempt may have renamed onto this name since the swap,
+                            // and this verdict is about the bytes this attempt probed, not whatever is there
+                            // by the time the verdict is acted on.
+                            if (cacheStillOurs(cacheFile, digest)) {
+                                deleteCachedFile(cacheFile);
+                            }
                             knownIncompatibleKeys.add(asset.key());
                             return null;
                         }
@@ -1722,7 +1727,12 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
 
                 Log.w(TAG, "acquireRemoteFile: download of " + cacheFile.getName()
                         + " failed integrity check, attempt " + attempt + "/" + MAX_DOWNLOAD_ATTEMPTS);
-                deleteCachedFile(cacheFile);
+                // Our bytes, our removal — unless a sibling attempt has since renamed valid bytes onto this
+                // name, in which case an unlink keyed on the name alone would leave the File it handed the
+                // display path pointing at nothing. See cacheStillOurs for what this does and does not prove.
+                if (cacheStillOurs(cacheFile, digest)) {
+                    deleteCachedFile(cacheFile);
+                }
             }
         } finally {
             if (reportProgress) {
@@ -1783,14 +1793,61 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
         return type == ImmichType.VIDEO ? "mp4" : "jpg";
     }
 
-    /** Deletes a cache file and its integrity sidecar. No-op for files the cache manager does not own. */
+    /**
+     * Deletes a cache file and its integrity sidecar, under the same lock as the swap. No-op for files the
+     * cache manager does not own.
+     *
+     * <p>The lock is not what decides <em>whether</em> this may delete — {@link #cacheStillOurs} does. It is
+     * what keeps a removal from being seen half-done: a sibling inspecting the name between the sidecar
+     * unlink and the file unlink would find media bytes whose reference value has already vanished. The lock
+     * is reentrant and {@link #removeFromCache} takes it too, so paths already holding it are unaffected.
+     */
     private void deleteCachedFile(File file) {
         if (file == null || !MediaCacheManager.isOwnedMediaCacheFile(file)) {
             return;
         }
-        MediaIntegrity.deleteSidecar(file);
-        if (file.exists() && !file.delete()) {
-            Log.w(TAG, "deleteCachedFile: could not delete " + file.getAbsolutePath());
+        downloadMutex.lock();
+        try {
+            MediaIntegrity.deleteSidecar(file);
+            if (file.exists() && !file.delete()) {
+                Log.w(TAG, "deleteCachedFile: could not delete " + file.getAbsolutePath());
+            }
+        } finally {
+            downloadMutex.unlock();
+        }
+    }
+
+    /**
+     * Whether the bytes at {@code cacheFile} are still the ones this attempt wrote, judged by the sidecar
+     * that names {@code digest}.
+     *
+     * <p>Why the lock alone does not cover this: the rotation worker and {@code media-prefetch} can be
+     * fetching one asset at the same time, and a sibling can rename its part onto this name between our swap
+     * and our failure-path unlink. An unlink keyed on the name alone then takes <em>their</em> freshly valid
+     * cache away, and the {@code File} they handed the display path points at nothing. The sidecar is the
+     * only per-landing token that exists — it is written with the digest of the attempt whose bytes are
+     * under it — so a sidecar naming different bytes means somebody else owns that name now and our verdict
+     * does not reach their file.
+     *
+     * <p>No sidecar, or an unreadable one, is answered as ours: the alternative would let an incompatible or
+     * corrupt original stay cached merely because ownership could not be proved, and a redundant cached file
+     * costs a re-fetch, never a wrong picture.
+     */
+    /**
+     * Package-private as the seam {@code MediaManagerCyclingTest} uses to pin the sidecar rule directly;
+     * driving a real sibling rename into place is not something a JVM test can schedule.
+     */
+    static boolean cacheStillOurs(File cacheFile, byte[] digest) {
+        try {
+            String stored = MediaIntegrity.readSidecar(cacheFile);
+            if (stored == null || stored.equalsIgnoreCase(MediaIntegrity.toHex(digest))) {
+                return true;
+            }
+            Log.w(TAG, "not deleting " + cacheFile.getName()
+                    + ": its sidecar names another attempt's bytes");
+            return false;
+        } catch (IOException e) {
+            return true;
         }
     }
 
