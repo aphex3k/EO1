@@ -12,7 +12,6 @@ import com.aphex3k.media.immich.ImmichSessionStore;
 import org.junit.AssumptionViolatedException;
 import org.junit.Before;
 
-import java.net.UnknownHostException;
 import java.util.Collections;
 import java.util.List;
 
@@ -20,7 +19,46 @@ import okhttp3.ResponseBody;
 import retrofit2.Response;
 
 
+/**
+ * The only test in this tree that asks a <b>real</b> Immich server whether the routes
+ * {@link ImmichApiService} declares still answer the way they did. That is deliberate and is the
+ * reason it is not rewritten against a fake server: an offline fixture can only agree with this
+ * repository's own belief about the paths, so it can never catch the thing this class exists to
+ * catch — a server release moving a route or changing a response under us. The offline half of
+ * that coverage already lives elsewhere ({@code ImmichMediaBackendMappingTest} and
+ * {@code ImmichApiServerVersionResponseTest} for the JSON shapes, {@code ImmichSessionStoreTest}
+ * for the token/credential protocol), so nothing here is the sole record of a shape.
+ *
+ * <p><b>Why this class can skip, and what makes it run again.</b> It depends on a server this
+ * repository does not run. Measured on 2026-12-05, {@code https://demo.immich.app} answers
+ * {@code POST /api/auth/login} with {@code 401 {"message":"Password login has been disabled"}} —
+ * for these public demo credentials and for everyone else's alike, so it is not a password someone
+ * changed and no change in this repository can undo it. A login the upstream refuses is an
+ * assumption this class cannot meet, not a defect in the code under test, so the class
+ * <em>skips</em>, quoting the server's own words in this class's standard output (Gradle's report
+ * prints a bare {@code <skipped/>} and drops the assumption message — see {@code unusable}) rather
+ * than reporting failures nobody caused. Every assertion in it is unchanged and runs the moment
+ * {@code authorize()}'s host accepts a password login for {@code email} again (or is pointed at an
+ * Immich server that does). The skip is meant to be read, not enjoyed: a suite that is green
+ * because a third party went dark is the worse outcome, so a wall of skipped
+ * {@code ImmichApiServiceTest} entries means "the live server refused or never answered" — never
+ * "the Immich client is fine", because the live routes this class would have checked went
+ * unchecked.
+ * {@link TestConfiguration#RunImmichTests} stays the separate, manual off switch.
+ */
 public class ImmichApiServiceTest {
+
+    /**
+     * Why the live server cannot be used for this JVM, or null when it has not been asked yet /
+     * answered well enough to run.
+     *
+     * <p>Recorded once per process because {@link ImmichSessionStore} is process-wide: the first
+     * refused login arms its 60-second failure cooldown, so every later {@code @Before} was refused
+     * by the store itself with a plain {@code IOException} — which is not an assumption, so one
+     * disabled upstream login arrived as 7 failures plus 1 skip, each naming the cooldown instead
+     * of the cause. The first verdict is the only one this class needs; the rest inherit it.
+     */
+    private static String liveServiceUnusableReason;
 
     private String userId;
     private String exampleImageId;
@@ -35,6 +73,12 @@ public class ImmichApiServiceTest {
 
         if (!TestConfiguration.RunImmichTests) {
             throw new AssumptionViolatedException("Skipping ImmichTest...");
+        }
+
+        // Already asked, already refused: inherit that verdict instead of asking the session store
+        // to log in again (its cooldown would answer with a plain IOException — a failure).
+        if (liveServiceUnusableReason != null) {
+            throw new AssumptionViolatedException(liveServiceUnusableReason);
         }
 
         if (userId == null) {
@@ -57,7 +101,12 @@ public class ImmichApiServiceTest {
 
                         if (response.code() != 201) {
                             throw new AssumptionViolatedException(
-                                    "Did somebody change the password of the demo account?");
+                                    "The Immich server at " + host + " refused the password login"
+                                            + " for " + email + " (" + describe(response) + "), so"
+                                            + " there is no live route left for this class to"
+                                            + " assert against. That is the service's own answer,"
+                                            + " not a password anyone changed — see the class"
+                                            + " comment for what would make it run again.");
                         }
 
                         assert response.body() != null;
@@ -66,8 +115,16 @@ public class ImmichApiServiceTest {
                     }
                 });
             }
-            catch (UnknownHostException e) {
-                throw new AssumptionViolatedException(e.getMessage());
+            catch (AssumptionViolatedException refused) {
+                throw unusable(refused.getMessage());
+            }
+            catch (java.io.IOException unreachable) {
+                // UnknownHostException is an IOException, as is a connect/read timeout: a server
+                // this class cannot reach is an assumption it cannot meet, never a failed
+                // assertion. The reason quotes the exception so a machine with no network reads
+                // differently from a server that answered 401.
+                throw unusable("Cannot reach the live Immich server at " + host + ": "
+                        + unreachable);
             }
 
             Response<ImmichApiMetadataSearchResponse> response = apiService.getAllAssets(
@@ -243,5 +300,43 @@ public class ImmichApiServiceTest {
         assertNotNull(response);
         if (String.valueOf(response.code()).startsWith("5")) throw new AssumptionViolatedException("Server Error");
         assertTrue(response.isSuccessful());
+    }
+
+    /**
+     * Says why no test in this JVM can run, remembers it so the rest of the class inherits one
+     * verdict rather than re-asking the server, and answers with the assumption that skips them.
+     *
+     * <p>The {@code println} is not decoration. Gradle's test reports write a bare {@code <skipped/>}
+     * element per test and drop the assumption message entirely — neither the XML nor the HTML names
+     * the cause, and the class's standard-output block is empty unless something writes to it. So
+     * without this line the reason built above would exist only in an IDE, and a reader of the
+     * report would see eight ignored tests and no explanation, which is the silence this whole
+     * mechanism is meant to avoid. Printed once per JVM, because the class shares one output block.
+     */
+    private static AssumptionViolatedException unusable(String reason) {
+        liveServiceUnusableReason = reason;
+        System.out.println("ImmichApiServiceTest: skipping every test in the class -- " + reason);
+        return new AssumptionViolatedException(reason);
+    }
+
+    /**
+     * A short, quotable account of an HTTP answer that was not what was wanted: the status the
+     * server chose, plus the words the server sent. Used only in skip reasons, so the reason states
+     * the finding instead of making whoever reads it reproduce it by hand.
+     */
+    private static String describe(Response<?> response) {
+        String body = "";
+        try {
+            ResponseBody error = response.errorBody();
+            if (error != null) {
+                body = error.string().trim();
+            }
+        } catch (Throwable ignored) {
+            // A body that will not decode must not displace the status line, which is the finding.
+        }
+        if (body.length() > 200) {
+            body = body.substring(0, 200) + "...";
+        }
+        return "HTTP " + response.code() + (body.isEmpty() ? "" : ": " + body);
     }
 }
