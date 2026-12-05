@@ -37,7 +37,11 @@ public final class RenderSilentVerdict {
 
     /**
      * @param lastRung           whether the ladder has run out (the {@code FALLBACK} stage)
-     * @param positionAtArmMs    the player's position when the paint deadline started, or {@code -1}
+     * @param positionAtArmMs    the player's position at the start of the window being counted — stamped at
+     *                           {@code prepared}, not when the deadline was armed — or {@code -1} when
+     *                           nothing had been read yet. A caller must not substitute the {@code 0} an
+     *                           unprepared player answers with: this method's {@code >= 0} guard reads that
+     *                           as a baseline, and the verdict below then states an advance nobody measured.
      * @param positionNowMs      its position now, or {@code -1}
      */
     public static Decision decide(boolean lastRung, int positionAtArmMs, int positionNowMs) {
