@@ -1771,6 +1771,59 @@ public class MediaManagerCyclingTest {
         assertEquals(1, listener.displayedKeys.size());
     }
 
+    /**
+     * The same sweep has to spare a part that belongs to a transfer in flight, and the only thing deciding
+     * that is the registry — the name looks identical. Asked per child rather than against a snapshot of the
+     * values, because a part that registered after the snapshot is still somebody's live download.
+     */
+    @Test
+    public void theSweepSparesAPartThatIsStillRegistered() throws Exception {
+        FakeBackend a = backendA(1);
+        FakeListener listener = new FakeListener();
+        MediaManager mm = manager(Arrays.asList(a), listener, 7L);
+        mm.prefetchEnabled = false;
+        File cacheDir = tmp.newFolder("cache");
+        File live = new File(cacheDir, "01234567-89ab-cdef-0123-456789dddd06.jpg.part-7");
+        File orphan = new File(cacheDir, "01234567-89ab-cdef-0123-456789ffff07.jpg.part-8");
+        Files.write(live.toPath(), "still arriving".getBytes(StandardCharsets.UTF_8));
+        Files.write(orphan.toPath(), "nobody owns me".getBytes(StandardCharsets.UTF_8));
+        MediaManager.registerPart(live);
+
+        mm.showNextImageLocked(cacheDir, tmp.newFolder("uploads"), directPoster, false);
+
+        assertTrue("the sweep deleted a part a transfer was registered as writing", live.exists());
+        assertFalse("the sweep left an orphan it should have reclaimed", orphan.exists());
+    }
+
+    /**
+     * Two attempts can be fetching one asset at once — the rotation worker and {@code media-prefetch} — and a
+     * privacy deletion has to reach <b>both</b> parts. Keying the registry by the cache name let the second
+     * registration overwrite the first, so one unlink later the survivor's rename landed the bytes the
+     * operator had asked this frame to stop holding.
+     */
+    @Test
+    public void everyPartStreamingTowardOneCacheNameIsRemovedWithIt() throws Exception {
+        FakeBackend a = backendA(1);
+        FakeListener listener = new FakeListener();
+        MediaManager mm = manager(Arrays.asList(a), listener, 7L);
+        mm.prefetchEnabled = false;
+        File cacheDir = tmp.newFolder("cache");
+        mm.showNextImageLocked(cacheDir, tmp.newFolder("uploads"), directPoster, false);
+
+        String id = "01234567-89ab-cdef-0123-456789eeee05";
+        File first = new File(cacheDir, id + ".jpg.part-1");
+        File second = new File(cacheDir, id + ".jpg.part-2");
+        Files.write(first.toPath(), "half a photo".getBytes(StandardCharsets.UTF_8));
+        Files.write(second.toPath(), "the other half".getBytes(StandardCharsets.UTF_8));
+        MediaManager.registerPart(first);
+        MediaManager.registerPart(second);
+
+        mm.removeFromCache(new File(cacheDir, id + ".jpg"));
+
+        assertFalse("the first in-flight part outlived a deletion of its cache name", first.exists());
+        assertFalse("the second in-flight part outlived a deletion of its cache name", second.exists());
+    }
+
     /** Minimal ISO 14496-12 ftyp box with major brand {@code heic} (16 bytes). */
     private static byte[] heicFtypBytes() {        byte[] b = new byte[16];
         b[3] = 16; // big-endian box size 0x00000010
