@@ -50,13 +50,20 @@ public class ImmichApiServiceTest {
 
     /**
      * Why the live server cannot be used for this JVM, or null when it has not been asked yet /
-     * answered well enough to run.
+     * answered well enough to run. Process-local by design: nothing here depends on the store's
+     * state when a test method starts, so {@code ImmichSessionStore.clearForTests()} — which points
+     * the store at a fresh empty session map, and runs from another class's {@code @Before} — has no
+     * bearing on this record, and the guard above answers before {@code attach()} is ever reached.
      *
-     * <p>Recorded once per process because {@link ImmichSessionStore} is process-wide: the first
-     * refused login arms its 60-second failure cooldown, so every later {@code @Before} was refused
-     * by the store itself with a plain {@code IOException} — which is not an assumption, so one
-     * disabled upstream login arrived as 7 failures plus 1 skip, each naming the cooldown instead
-     * of the cause. The first verdict is the only one this class needs; the rest inherit it.
+     * <p>Recorded once per process because {@link ImmichSessionStore} is process-wide and one login
+     * serves the whole class. A refused attempt arms that session's 60-second
+     * {@code FAILURE_COOLDOWN_MS}, so the next {@code @Before} trips {@code loginLocked}'s cooldown
+     * guard — and that guard is raised <em>before any request is sent</em>, inside
+     * {@code session.token()}, not by {@code ImmichApiService.login} and not by a refresh the auth
+     * interceptor drives. What it raises is a plain {@code IOException}, which JUnit treats as a
+     * failure rather than a skip. That is how one closed upstream arrived as 7 failures plus 1 skip,
+     * every one of them naming the cooldown instead of the cause. The first verdict is the only one
+     * this class needs; the rest inherit it.
      */
     private static String liveServiceUnusableReason;
 
@@ -75,8 +82,9 @@ public class ImmichApiServiceTest {
             throw new AssumptionViolatedException("Skipping ImmichTest...");
         }
 
-        // Already asked, already refused: inherit that verdict instead of asking the session store
-        // to log in again (its cooldown would answer with a plain IOException — a failure).
+        // Already asked, already refused: inherit that verdict. Asking again would trip the store's
+        // cooldown guard, which throws an IOException from inside session.token() before any request
+        // goes out — a failure, and one naming the mask instead of the cause.
         if (liveServiceUnusableReason != null) {
             throw new AssumptionViolatedException(liveServiceUnusableReason);
         }
@@ -123,6 +131,22 @@ public class ImmichApiServiceTest {
                 // this class cannot reach is an assumption it cannot meet, never a failed
                 // assertion. The reason quotes the exception so a machine with no network reads
                 // differently from a server that answered 401.
+                //
+                // The boundary of that claim, since a broad catch is exactly where a real bug goes
+                // quiet: the three auth exceptions token() declares — AuthenticationFailed,
+                // AuthenticationUnavailable, InvalidCredentials — extend Exception, not IOException,
+                // so they still escape and FAIL the test; a server that handed back a shape this app
+                // cannot use is a finding, not an outage. The same is true of every request made
+                // after this block. What the catch cannot tell apart is the one case it exists for:
+                // an IOException on the login POST is a dead network, a server that died mid-body, or
+                // a broken auth client, and all three read identically. Measured against a stub that
+                // drops the connection mid-body: the read fails as ProtocolException out of
+                // execute(), so a truncated answer is classified here and never as a refusal with a
+                // status. That residue is why the reason quotes the exception, and why the
+                // session wiring is witnessed offline — ImmichSessionStoreTest's
+                // aFailedLoginCoolsDownInsteadOfRetryingEveryCall and ImmichClientV3Test's
+                // aRebuiltClientReusesTheSessionInsteadOfLoggingInAgain — rather than relying on this
+                // class to notice a broken auth client.
                 throw unusable("Cannot reach the live Immich server at " + host + ": "
                         + unreachable);
             }
@@ -326,13 +350,26 @@ public class ImmichApiServiceTest {
      */
     private static String describe(Response<?> response) {
         String body = "";
-        try {
-            ResponseBody error = response.errorBody();
-            if (error != null) {
+        final ResponseBody error = response.errorBody();
+        if (error != null) {
+            try {
                 body = error.string().trim();
+            } catch (Throwable unreadable) {
+                // A body that will not decode must not displace the status line, which is the
+                // finding. A truncated stream is the ordinary way here: a 500 answer whose body
+                // ends early arrives as a 200-then-EOF, and that throws mid-read.
+            } finally {
+                // Closed regardless of how the read ended, because this runs while the response is
+                // still open: a ResponseBody nobody closes is a connection nobody hands back, and
+                // okhttp reports it as a leaked body on a path whose whole job is to explain
+                // something to a human. string() closes on the paths it completes; this is the one
+                // it cannot.
+                try {
+                    error.close();
+                } catch (Throwable ignored) {
+                    // Nothing to report: the status line below is the finding either way.
+                }
             }
-        } catch (Throwable ignored) {
-            // A body that will not decode must not displace the status line, which is the finding.
         }
         if (body.length() > 200) {
             body = body.substring(0, 200) + "...";
