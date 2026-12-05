@@ -54,6 +54,23 @@ public class MediaCacheManagerTest {
         assertTrue(MediaCacheManager.isOwnedMediaCacheFile(imageConverted));
     }
 
+    /**
+     * A download in flight has nothing at its final name yet, so a deletion path that asks "is it on disk"
+     * before "is it ours" refuses to remove the bytes it was called for. The name question is the one it needs;
+     * {@link MediaCacheManager#isOwnedMediaCacheFile} keeps its existence requirement for eviction, where a
+     * candidate has to be a real file to be a victim at all.
+     */
+    @Test
+    public void anOwnedNameIsOwnedBeforeAnythingExistsAtIt() {
+        File streamed = new File(cacheDir, "178a4ea6-6675-49c7-be59-674b84987622.jpg");
+        assertFalse(streamed.isFile());
+        assertTrue(MediaCacheManager.isOwnedMediaCacheName(streamed.getName()));
+        assertFalse("the file form still requires a file, or eviction would list nothing as a victim",
+                MediaCacheManager.isOwnedMediaCacheFile(streamed));
+        assertFalse("a part is outside the pattern by design, so eviction cannot eat a live download",
+                MediaCacheManager.isOwnedMediaCacheName(streamed.getName() + ".part-7"));
+    }
+
     @Test
     public void listEvictableMediaSkipsDirectoriesAndProtectedPaths() throws IOException {
         File original = writeFile("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.mp4", "orig");
