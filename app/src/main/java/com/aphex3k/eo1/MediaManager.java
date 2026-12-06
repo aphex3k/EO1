@@ -82,10 +82,60 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
     private static final int MAX_WEB_FALLBACKS_PER_CYCLE = 3;
 
     /**
-     * Serializes cache-file writes so a download stream and the UI-side cache removal can never
-     * truncate or read each other's file.
+     * Serializes the <em>swap and the removal</em> of cache files, so a download finishing and a cache
+     * removal can never truncate or read each other's file.
+     *
+     * <p><b>What it must never hold: an open socket.</b> It used to cover the whole response-body copy, and
+     * the cost was whoever asked for the cache next — including {@code MainActivity}'s ladder, which deletes
+     * a poisoned artifact from the UI thread. A stall snapshot on an EO1 (2026-12-02,
+     * {@code report-1796277474101}) shows that wait precisely: main thread {@code WAITING} on this lock, and
+     * {@code media-prefetch} {@code RUNNABLE} in {@code Posix.recvfrom} holding it, with a thumbnail thread
+     * parked behind them both. There is no bound to put on that hold — OkHttp's 25 s timeout is per
+     * {@code read()}, not per transfer — so a server that dribbles bytes could stop the panel for as long as
+     * it liked. Downloads now stream to a {@code .part-} file outside the lock and take it only to rename,
+     * which is the mutual exclusion the sentence above actually describes.
+     *
+     * <p>Every taker is therefore bounded by filesystem work: {@link #acquireRemoteFile} (one rename),
+     * {@link #dropCachedAsset} (a directory walk and two unlinks), {@link #removeFromCache} and
+     * {@link #deleteCachedFile} (one unlink each, plus the registered part where there is one). Order is
+     * always outer-first, never the reverse: no site may take this lock and then block on anything that wants
+     * it — which is also why the digest comparison that decides ownership ({@link #cacheStillOurs}) reads a
+     * 40-byte sidecar rather than re-hashing the file under the lock.
      */
     private static final ReentrantLock downloadMutex = new ReentrantLock();
+
+    /**
+     * Infix of an in-flight download's file name: {@code <cacheName>.part-<n>}, in the cache directory.
+     *
+     * <p>The name is deliberately <em>not</em> matched by
+     * {@link MediaCacheManager#isOwnedMediaCacheFile} — that is what keeps a half-written download from being
+     * chosen as an eviction victim out from under the thread writing it. The same invisibility is why an
+     * orphan needs its own sweeper: see {@link #sweepPartFiles}.
+     */
+    private static final String PART_INFIX = ".part-";
+
+    /** Per-attempt suffix, so the rotation worker and {@code media-prefetch} may fetch one asset at once. */
+    private static final AtomicInteger partSequence = new AtomicInteger();
+
+    /**
+     * Part path &rarr; that part, while some transfer is streaming into it.
+     *
+     * <p>A deletion has to be able to reach bytes that are still arriving, or a privacy removal
+     * ({@link #dropCachedAsset}, which carries Flickr's terms) would unlink nothing and let the rename land
+     * the removed photo back on disk. A registry rather than a directory scan because the thread that calls
+     * {@link #removeFromCache} is often the UI thread, and a scan is the very cost this file's history keeps
+     * putting back somewhere it does not belong.
+     */
+    private static final ConcurrentHashMap<String, File> partsInFlight = new ConcurrentHashMap<>();
+
+    /**
+     * The cache directory this instance has already swept.
+     *
+     * <p>An instance field, not a static one: a {@code MediaManager} is built per Activity, so a process that
+     * restarts its Activity re-sweeps, which is the moment a part left by a killed download most needs
+     * finding. The registry above stays static because the lock it guards is.
+     */
+    private final AtomicReference<File> partSweepDir = new AtomicReference<>();
 
     /** Prevents overlapping showNextImage worker threads (timer + retry + web control). */
     private final AtomicBoolean showNextInFlight = new AtomicBoolean(false);
@@ -1509,6 +1559,12 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
             deleteCachedFile(cacheFile);
         }
 
+        // Swept here, on a download thread, before any space figure is taken: a part left by a killed process
+        // is invisible to eviction (its name is outside the cache manager's pattern by design), so this is the
+        // only reclamation it will ever see — and sweeping after bytesNeeded would quote a free-space number
+        // that the sweep had already changed.
+        sweepPartFiles(cacheDir);
+
         // An unknown size is not a licence to reserve the ceiling: ceiling+margin is ~1.15 GB, which is
         // more than a working frame keeps free, because this app's own cache fills the /data partition
         // (4.8 GB on an EO2, nearly all of it media — the "~800 MB" figure this line used to cite as the
@@ -1558,21 +1614,81 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                     throw new MediaDownloadFailedException(e);
                 }
 
-                final byte[] digest;
-                downloadMutex.lock();
-                try (InputStream in = body) {
-                    digest = MediaIntegrity.writeStreamToFile(cacheFile, in);
-                } catch (IOException e) {
-                    deleteCachedFile(cacheFile);
-                    if (attempt < MAX_DOWNLOAD_ATTEMPTS) {
-                        Log.w(TAG, "acquireRemoteFile: download of " + asset.key()
-                                + " truncated mid-stream, attempt " + attempt + "/"
-                                + MAX_DOWNLOAD_ATTEMPTS + ": " + e);
-                        continue;
+                // Stream to a part, OUTSIDE the lock: see downloadMutex for why the copy may not hold it.
+                // The bytes are not visible under their final name until the swap below, which also means a
+                // process killed mid-download can no longer leave a truncated file at the cache name for the
+                // integrity gate to discover later.
+                final File partFile = newPartFile(cacheFile);
+                byte[] digest = null;
+                boolean partSurvived = false;
+                boolean swapped = false;
+                // Registered for the whole of the transfer <em>and</em> the swap. Retiring it as soon as the
+                // last byte lands would open the hole the guard below exists to close: a removal arriving
+                // between the end of the stream and the rename would consult the registry, find nothing, see
+                // no file at the final name either, and delete nothing — and then the rename would land the
+                // bytes it was supposed to have destroyed.
+                //
+                // What this cannot close, and no ordering of it can: a removal that arrives <em>before</em>
+                // this line finds nothing registered and deletes nothing either. That window is held shut by
+                // the backend's durable mark, not by the registry — the mark is what keeps a forgotten photo
+                // out of {@code resolveOriginal}, and the next catalog pass is what evicts anything that
+                // landed in the meantime. Wrapping this put in downloadMutex has been suggested and does not
+                // help: a deletion that finishes before the lock is taken still sees an empty registry.
+                registerPart(partFile);
+                try {
+                    try (InputStream in = body) {
+                        digest = MediaIntegrity.writeStreamToFile(partFile, in);
+                    } catch (IOException e) {
+                        deletePart(partFile);
+                        if (attempt < MAX_DOWNLOAD_ATTEMPTS) {
+                            Log.w(TAG, "acquireRemoteFile: download of " + asset.key()
+                                    + " truncated mid-stream, attempt " + attempt + "/"
+                                    + MAX_DOWNLOAD_ATTEMPTS + ": " + e);
+                            continue;
+                        }
+                        throw e;
                     }
-                    throw e;
+
+                    // The swap is the whole critical section: one rename, no socket, no directory walk.
+                    downloadMutex.lock();
+                    try {
+                        // A part that vanished was removed on purpose — removeFromCache unlinks the registered
+                        // part together with the file it belongs to, and dropCachedAsset reaches it that way
+                        // for a photo the listing no longer describes. Renaming our bytes onto the cache name
+                        // would put a forgotten asset back with no later catalog pass able to notice, so
+                        // refusing is the terms-of-use behaviour, not a filesystem quirk. Failing WITH a cause
+                        // is equally deliberate: a cause-less failure is the rung-failure the ladder reads as a
+                        // verdict about the asset, and this one is nobody's asset — it is somebody's deletion.
+                        partSurvived = partFile.isFile();
+                        swapped = partSurvived && partFile.renameTo(cacheFile);
+                    } finally {
+                        downloadMutex.unlock();
+                    }
                 } finally {
-                    downloadMutex.unlock();
+                    retirePart(partFile);
+                    // After a successful swap there is nothing at this path to collect; after any abrupt
+                    // exit — a RuntimeException out of the writer, a failed rename onto a busy name — this is
+                    // the only thing that ever removes the part. The once-per-manager sweep is for a part whose
+                    // owner stopped existing, which is a different event and a slower one.
+                    if (partFile.exists()) {
+                        deletePart(partFile);
+                    }
+                }
+                if (!swapped) {
+                    // The part is already collected by the finally above, which is the only unlink for it.
+                    //
+                    // Failing WITH a cause is what keeps this out of the ladder's asset-verdict path. What it
+                    // does NOT do is stop a re-fetch: the rotation loop treats a caused failure as stream
+                    // trouble and may refetch the catalog and try this asset again, and nothing here refuses
+                    // the second attempt. That is deliberate and safe only because of the backend's durable
+                    // mark — for Flickr, retention.markForgotten is persisted before this code runs, so the
+                    // refetch resolves to null and the next catalog pass evicts whatever is on disk. The
+                    // guarantee that a forgotten photo stays gone is held by that mark; this guard's job is
+                    // narrower — a removal that did land must not be undone by the transfer already running.
+                    throw new MediaDownloadFailedException(new IOException(partSurvived
+                            ? "Could not rename " + partFile.getName() + " onto " + cacheFile.getName()
+                            : "In-flight download of " + asset.key()
+                                    + " was removed from the cache during the transfer"));
                 }
 
                 if (MediaIntegrity.isDownloadValid(cacheFile, digest, fallback,
@@ -1591,7 +1707,12 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                         if (reason != null) {
                             Log.w(TAG, "acquireRemoteFile: " + cacheFile.getName() + " is " + reason
                                     + "; discarding it and falling back for " + asset.key());
-                            deleteCachedFile(cacheFile);
+                            // Only ours: a sibling attempt may have renamed onto this name since the swap,
+                            // and this verdict is about the bytes this attempt probed, not whatever is there
+                            // by the time the verdict is acted on.
+                            if (cacheStillOurs(cacheFile, digest)) {
+                                deleteCachedFile(cacheFile);
+                            }
                             knownIncompatibleKeys.add(asset.key());
                             return null;
                         }
@@ -1608,7 +1729,12 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
 
                 Log.w(TAG, "acquireRemoteFile: download of " + cacheFile.getName()
                         + " failed integrity check, attempt " + attempt + "/" + MAX_DOWNLOAD_ATTEMPTS);
-                deleteCachedFile(cacheFile);
+                // Our bytes, our removal — unless a sibling attempt has since renamed valid bytes onto this
+                // name, in which case an unlink keyed on the name alone would leave the File it handed the
+                // display path pointing at nothing. See cacheStillOurs for what this does and does not prove.
+                if (cacheStillOurs(cacheFile, digest)) {
+                    deleteCachedFile(cacheFile);
+                }
             }
         } finally {
             if (reportProgress) {
@@ -1669,14 +1795,200 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
         return type == ImmichType.VIDEO ? "mp4" : "jpg";
     }
 
-    /** Deletes a cache file and its integrity sidecar. No-op for files the cache manager does not own. */
+    /**
+     * Deletes a cache file and its integrity sidecar, under the same lock as the swap. No-op for files the
+     * cache manager does not own.
+     *
+     * <p>The lock is not what decides <em>whether</em> this may delete — {@link #cacheStillOurs} does. It is
+     * what keeps a removal from being seen half-done: a sibling inspecting the name between the sidecar
+     * unlink and the file unlink would find media bytes whose reference value has already vanished. The lock
+     * is reentrant and {@link #removeFromCache} takes it too, so paths already holding it are unaffected.
+     */
     private void deleteCachedFile(File file) {
         if (file == null || !MediaCacheManager.isOwnedMediaCacheFile(file)) {
             return;
         }
-        MediaIntegrity.deleteSidecar(file);
-        if (file.exists() && !file.delete()) {
-            Log.w(TAG, "deleteCachedFile: could not delete " + file.getAbsolutePath());
+        downloadMutex.lock();
+        try {
+            MediaIntegrity.deleteSidecar(file);
+            if (file.exists() && !file.delete()) {
+                Log.w(TAG, "deleteCachedFile: could not delete " + file.getAbsolutePath());
+            }
+        } finally {
+            downloadMutex.unlock();
+        }
+    }
+
+    /**
+     * Whether the bytes at {@code cacheFile} are still the ones this attempt wrote, judged by the sidecar
+     * that names {@code digest}.
+     *
+     * <p>Why the lock alone does not cover this: the rotation worker and {@code media-prefetch} can be
+     * fetching one asset at the same time, and a sibling can rename its part onto this name between our swap
+     * and our failure-path unlink. An unlink keyed on the name alone then takes <em>their</em> freshly valid
+     * cache away, and the {@code File} they handed the display path points at nothing. The sidecar is the
+     * only per-landing token that exists — it is written with the digest of the attempt whose bytes are
+     * under it — so a sidecar naming different bytes means somebody else owns that name now and our verdict
+     * does not reach their file.
+     *
+     * <p>No sidecar, or an unreadable one, is answered as ours: the alternative would let an incompatible or
+     * corrupt original stay cached merely because ownership could not be proved, and a redundant cached file
+     * costs a re-fetch, never a wrong picture.
+     */
+    /**
+     * Package-private as the seam {@code MediaManagerCyclingTest} uses to pin the sidecar rule directly;
+     * driving a real sibling rename into place is not something a JVM test can schedule.
+     */
+    static boolean cacheStillOurs(File cacheFile, byte[] digest) {
+        try {
+            String stored = MediaIntegrity.readSidecar(cacheFile);
+            if (stored == null || stored.equalsIgnoreCase(MediaIntegrity.toHex(digest))) {
+                return true;
+            }
+            Log.w(TAG, "not deleting " + cacheFile.getName()
+                    + ": its sidecar names another attempt's bytes");
+            return false;
+        } catch (IOException e) {
+            return true;
+        }
+    }
+
+    /** The file an in-flight download is streaming into, named after the name it will be renamed onto. */
+    private static File newPartFile(File cacheFile) {
+        return new File(cacheFile.getParentFile(),
+                cacheFile.getName() + PART_INFIX + partSequence.incrementAndGet());
+    }
+
+    /**
+     * Declares a part as belonging to a transfer in flight. Package-private as the seam
+     * {@code MediaManagerCyclingTest} uses to put two attempts on one cache name on disk without driving two
+     * real downloads through a socket.
+     *
+     * <p><b>Keyed by the part's own path, never by the cache name it is streaming toward.</b> Two attempts can
+     * be fetching one asset at once — the rotation worker and {@code media-prefetch} — and a key of
+     * {@code cacheFile.getAbsolutePath()} means the second {@code put} silently replaces the first entry, so a
+     * privacy deletion would unlink one part and let the other attempt rename its bytes into place. The value
+     * is the same {@code File}: {@link #removePartFor} answers "which parts belong to this cache name" by
+     * parsing each registered part's name, which is the one relation the key no longer has to carry.
+     */
+    static void registerPart(File part) {
+        partsInFlight.put(part.getAbsolutePath(), part);
+    }
+
+    /**
+     * Whether any transfer in flight is streaming toward {@code cacheFile}, which is how
+     * {@link #removeFromCache} knows there is something to remove when nothing exists at that name yet.
+     */
+    private static boolean hasPartFor(File cacheFile) {
+        String cachePath = cacheFile.getAbsolutePath();
+        for (File part : partsInFlight.values()) {
+            File owner = cacheFileOfPart(part);
+            if (owner != null && owner.getAbsolutePath().equals(cachePath)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Unregisters the part of the attempt that owns it, by its own path — so one attempt finishing can never
+     * retire a sibling's registration.
+     */
+    private static void retirePart(File part) {
+        partsInFlight.remove(part.getAbsolutePath());
+    }
+
+    private static void deletePart(File part) {
+        if (part.exists() && !part.delete()) {
+            Log.w(TAG, "download: could not delete part " + part.getAbsolutePath());
+        }
+    }
+
+    /**
+     * Unlinks <b>every</b> part currently streaming toward {@code cacheFile}. Callers hold
+     * {@link #downloadMutex}.
+     *
+     * <p>This is the half of the swap guard that makes it mean anything: without it, a removal during a
+     * transfer unlinks a file that does not exist yet, and the rename then lands the bytes anyway — turning a
+     * privacy removal into a no-op with a completed download on top of it. Every, not first: with two
+     * concurrent attempts at one name, deleting one of them still leaves the other free to land the bytes the
+     * operator asked this frame to stop holding. Deletion paths only; an attempt finishing its own cleanup uses
+     * {@link #retirePart}, which touches nothing but its own entry.
+     */
+    private static void removePartFor(File cacheFile) {
+        String cachePath = cacheFile.getAbsolutePath();
+        for (File part : partsInFlight.values()) {
+            File owner = cacheFileOfPart(part);
+            if (owner != null && owner.getAbsolutePath().equals(cachePath)
+                    && partsInFlight.remove(part.getAbsolutePath(), part)) {
+                deletePart(part);
+            }
+        }
+    }
+
+    /**
+     * The cache file a part belongs to, or {@code null} when {@code candidate} is not a name this class
+     * minted. Parsing the name rather than searching the registry because {@link #dropCachedAsset} walks the
+     * directory and reaches a part directly, without ever naming the file it is streaming toward.
+     */
+    @Nullable
+    private static File cacheFileOfPart(File candidate) {
+        String name = candidate.getName();
+        int infix = name.indexOf(PART_INFIX);
+        if (infix <= 0) {
+            return null;
+        }
+        return new File(candidate.getParentFile(), name.substring(0, infix));
+    }
+
+    /**
+     * Deletes part files a previous process left behind, once per {@code MediaManager} — which, since one is
+     * built per Activity, is once per launch.
+     *
+     * <p>Mandatory, not tidiness. A part's name is deliberately outside
+     * {@link MediaCacheManager#isOwnedMediaCacheFile} — so eviction cannot pick a half-written download as a
+     * victim — and {@link MediaCacheManager#ensureSpace} is the only sweep this app has, which together means
+     * an orphan is invisible to every reclamation path forever. On a 4.8 GB partition this app's own cache
+     * already fills, that is a permanent leak with no route to notice it. Called from a download, never from
+     * the UI thread, and once per directory: it is a directory walk.
+     */
+    private void sweepPartFiles(File cacheDir) {
+        if (cacheDir == null || !cacheDir.isDirectory()) {
+            return;
+        }
+        File sweptFor = partSweepDir.get();
+        if (sweptFor != null) {
+            // Once per manager, whatever the directory named. A second cache dir is not a thing this app
+            // does — mediaCacheDir can be re-assigned on an Activity recreation, but to the same
+            // getCacheDir() — and a MediaManager is built per Activity, so "one sweep per manager" already
+            // means "one sweep per launch". Falling through to re-walk a directory of thousands of files
+            // before every download because the path object differs would make this the most expensive
+            // thing a fetch does, and it is the walk, not the finding, that has to be bounded.
+            return;
+        }
+        if (!partSweepDir.compareAndSet(null, cacheDir)) {
+            return;   // another thread is sweeping right now
+        }
+        File[] children = cacheDir.listFiles();
+        if (children == null) {
+            // A transient failure must not spend the one sweep this process gets: hand the marker back so
+            // the next download tries again, or a single unreadable listing disables the only reclamation
+            // path an orphaned part ever has.
+            partSweepDir.compareAndSet(cacheDir, null);
+            return;
+        }
+        int swept = 0;
+        for (File child : children) {
+            // The registry is asked afresh per child, never snapshotted: a part created after a snapshot of
+            // the values would be deleted out from under the transfer writing it. The question is cheap, the
+            // map is a handful of entries, and this is the only place that could destroy a live download.
+            if (child.isFile() && child.getName().contains(PART_INFIX)
+                    && !partsInFlight.containsKey(child.getAbsolutePath()) && child.delete()) {
+                swept++;
+            }
+        }
+        if (swept > 0) {
+            Log.i(TAG, "swept " + swept + " leftover download part(s) from " + cacheDir.getAbsolutePath());
         }
     }
 
@@ -1765,24 +2077,54 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
 
     @Override
     public void removeFromCache(final File file) {
-        if (file == null || !file.isFile()) {
+        if (file == null) {
             return;
         }
-        // The cache dir changes per-activity in theory; only remove from the dir we know about.
-        if (mediaCacheDir != null && !file.getParentFile().getAbsolutePath().equals(mediaCacheDir.getAbsolutePath())) {
+        // A download still streaming has no file under its final name yet, only a registered part, and the
+        // removal still has to reach it: otherwise a privacy delete that lands mid-transfer unlinks nothing
+        // and the rename at the end of the transfer puts the bytes back. So "is there anything by this name"
+        // is asked of the name and the registry, not of the disk.
+        File partOwner = cacheFileOfPart(file);
+        boolean fileIsPart = partOwner != null;
+        if (!file.isFile() && !fileIsPart && !hasPartFor(file)) {
+            return;
+        }
+        // The cache dir changes per-activity in theory; only remove from the dir we know about. A bare
+        // relative name has no parent at all, and File.getParentFile() answers that with null rather than
+        // throwing something readable — this runs on the UI thread, so the refusal has to be a log line.
+        File parent = file.getParentFile();
+        if (mediaCacheDir != null && (parent == null
+                || !parent.getAbsolutePath().equals(mediaCacheDir.getAbsolutePath()))) {
             Log.i(TAG, "removeFromCache: refusing, " + file + " not in " + mediaCacheDir);
             return;
         }
-        if (!MediaCacheManager.isOwnedMediaCacheFile(file)) {
+        // The name, not the file: while a download streams, nothing exists at this path yet and the only
+        // question is whether the name is one this cache owns. isOwnedMediaCacheFile() answers that with
+        // "is it on disk", which would refuse exactly the removal this branch is here for.
+        if (!fileIsPart && !MediaCacheManager.isOwnedMediaCacheName(file.getName())) {
             Log.i(TAG, "removeFromCache: refusing, " + file + " not owned media cache file");
             return;
         }
 
         try {
             downloadMutex.lock();
-            MediaIntegrity.deleteSidecar(file);
-            if (file.exists() && !file.delete()) {
-                Log.w(TAG, "removeFromCache: could not delete " + file.getAbsolutePath());
+            if (fileIsPart) {
+                // Somebody named the part directly — dropCachedAsset walks the cache directory, and a part
+                // lies next to the media name it is streaming toward, matched by the same id prefix. The
+                // ownership regex above does not describe a name this class minted, so the branch that does
+                // not need it is the one that works. Dropping the registry entry first means the attempt that
+                // owns these bytes sees them gone at its swap and refuses to land them — keyed by the part's
+                // own path, which is what registerPart stores.
+                partsInFlight.remove(file.getAbsolutePath(), file);
+                if (file.exists() && !file.delete()) {
+                    Log.w(TAG, "removeFromCache: could not delete part " + file.getAbsolutePath());
+                }
+            } else {
+                removePartFor(file);
+                MediaIntegrity.deleteSidecar(file);
+                if (file.exists() && !file.delete()) {
+                    Log.w(TAG, "removeFromCache: could not delete " + file.getAbsolutePath());
+                }
             }
         } catch (Exception e) {
             Log.w(TAG, "removeFromCache: " + file.getAbsolutePath(), e);

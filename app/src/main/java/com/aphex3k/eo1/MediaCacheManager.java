@@ -116,10 +116,19 @@ public class MediaCacheManager {
     }
 
     public static boolean isOwnedMediaCacheFile(File file) {
-        if (file == null || !file.isFile()) {
-            return false;
-        }
-        return MEDIA_CACHE_NAME.matcher(file.getName()).matches();
+        return file != null && file.isFile() && isOwnedMediaCacheName(file.getName());
+    }
+
+    /**
+     * The same test on a <em>name</em>, with no claim about the disk.
+     *
+     * <p>{@link #isOwnedMediaCacheFile} needs the file to exist, which is right for an eviction candidate and
+     * wrong for a caller that is trying to remove bytes a download is still streaming into a part file — where
+     * the final name does not exist yet and the ownership question is only about the name. Answering "not
+     * owned" from "not on disk" is how a privacy deletion mid-transfer turns into a no-op.
+     */
+    public static boolean isOwnedMediaCacheName(String name) {
+        return name != null && MEDIA_CACHE_NAME.matcher(name).matches();
     }
 
     /**

@@ -3,6 +3,8 @@ package com.aphex3k.eo1;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.fail;
 import static org.junit.Assert.assertTrue;
 
@@ -35,7 +37,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Drives {@link MediaManager}'s merged-pool rotation over fake in-memory backends:
@@ -1586,9 +1591,271 @@ public class MediaManagerCyclingTest {
         assertEquals(2, a.fetchCount.get());
     }
 
+    /**
+     * A body that announces its first byte and then holds the connection open.
+     *
+     * <p>The point is not the bytes — it is that a transfer is <em>in progress</em> while the test asks the
+     * cache for something else, which is the only way to see what a lock costs. Nothing here is emulating a
+     * slow network for effect: OkHttp's 25 s timeout is per {@code read()}, not per transfer, so a server
+     * that dribbles bytes produces exactly this shape with no timeout and no error anywhere. That is the
+     * state an EO1's stall snapshot caught on 2026-12-02, with the UI thread parked behind it.
+     */
+    private static final class GateBody extends FilterInputStream {
+        private final CountDownLatch firstByte;
+        private final CountDownLatch release;
+        private boolean announced;
+
+        GateBody(InputStream in, CountDownLatch firstByte, CountDownLatch release) {
+            super(in);
+            this.firstByte = firstByte;
+            this.release = release;
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws IOException {
+            int read = super.read(buffer, offset, length);
+            if (read > 0 && !announced) {
+                announced = true;
+                firstByte.countDown();
+                try {
+                    release.await(20L, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return read;
+        }
+    }
+
+    /** One asset, served through a {@link GateBody}, counting every open. */
+    private FakeBackend gatedBackend(String assetId, CountDownLatch firstByte, CountDownLatch release,
+                                     AtomicInteger opens) {
+        return new FakeBackend("fakeA", "immich", remoteAsset(assetId, "fakeA")) {
+            @Override
+            public MediaSource resolveOriginal(MediaAsset asset) {
+                return MediaSource.remoteOriginal(new MediaSource.Opener() {
+                    @Override
+                    public InputStream open() {
+                        opens.incrementAndGet();
+                        return new GateBody(new ByteArrayInputStream(contentFor(asset.id)),
+                                firstByte, release);
+                    }
+                }, null, null);
+            }
+        };
+    }
+
+    /**
+     * The lock fix, measured as a wait rather than as a stack trace. Copying a response body used to happen
+     * inside {@code downloadMutex}, and {@code removeFromCache} — which the display ladder calls from the UI
+     * thread — queues behind it. The old code fails this test by construction: the deletion returns only
+     * when the transfer is released, twenty seconds later.
+     */
+    @Test
+    public void aCacheDeletionDoesNotWaitForAnInFlightDownload() throws Exception {
+        String slowId = "01234567-89ab-cdef-0123-456789aaaa01";
+        CountDownLatch firstByte = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        FakeListener listener = new FakeListener();
+        MediaManager mm = manager(Arrays.asList(
+                gatedBackend(slowId, firstByte, release, new AtomicInteger())), listener, 7L);
+        mm.prefetchEnabled = false;
+        File cacheDir = tmp.newFolder("cache");
+        File uploads = tmp.newFolder("uploads");
+        File other = new File(cacheDir, "01234567-89ab-cdef-0123-456789bbbb02.jpg");
+        Files.write(other.toPath(), "cached earlier".getBytes(StandardCharsets.UTF_8));
+
+        AtomicReference<Throwable> tickFailure = new AtomicReference<>();
+        Thread tick = new Thread(() -> {
+            try {
+                mm.showNextImageLocked(cacheDir, uploads, directPoster, false);
+            } catch (Throwable t) {
+                tickFailure.set(t);
+            }
+        }, "test-rotation");
+        tick.start();
+        assertTrue("the gated download never started", firstByte.await(10L, TimeUnit.SECONDS));
+
+        long startedAtNs = System.nanoTime();
+        mm.removeFromCache(other);
+        long waitedMs = (System.nanoTime() - startedAtNs) / 1_000_000L;
+
+        release.countDown();
+        tick.join(20_000L);
+        assertFalse("the cache removal did not happen at all", other.exists());
+        assertTrue("the cache removal waited " + waitedMs + "ms for someone else's socket",
+                waitedMs < 5_000L);
+        assertNull(tickFailure.get());
+        assertEquals("the gated clip still displays once its transfer is let go",
+                1, listener.displayedKeys.size());
+    }
+
+    /**
+     * A removal that lands <em>while</em> bytes are arriving has to reach those bytes, or it deletes nothing
+     * and the swap then puts them back — which turns a Flickr privacy eviction (the caller that matters) into a
+     * no-op with a completed download on top of it. Nothing exists under the final name during a transfer, so
+     * this is the case a {@code file.isFile()} guard silently misses, and the evidence that the removal worked
+     * is that <b>the transfer fails</b>: one open refused, then the pipeline's ordinary retry.
+     *
+     * <p>The retried bytes landing at the end is correct, not a leak, and the test says so rather than
+     * pretending otherwise — for a forgotten Flickr photo it is the durable <em>mark</em> that keeps them
+     * unfetched ({@code resolveOriginal} answers null), never this unlink.
+     */
+    @Test
+    public void bytesDeletedDuringATransferAreNotRenamedIntoPlaceByThatTransfer() throws Exception {
+        String slowId = "01234567-89ab-cdef-0123-456789dddd04";
+        CountDownLatch firstByte = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger opens = new AtomicInteger();
+        FakeListener listener = new FakeListener();
+        MediaManager mm = manager(Arrays.asList(
+                gatedBackend(slowId, firstByte, release, opens)), listener, 7L);
+        mm.prefetchEnabled = false;
+        File cacheDir = tmp.newFolder("cache");
+        File uploads = tmp.newFolder("uploads");
+        File cached = new File(cacheDir, slowId + ".jpg");
+
+        AtomicReference<Throwable> tickFailure = new AtomicReference<>();
+        Thread tick = new Thread(() -> {
+            try {
+                mm.showNextImageLocked(cacheDir, uploads, directPoster, false);
+            } catch (Throwable t) {
+                tickFailure.set(t);
+            }
+        }, "test-rotation");
+        tick.start();
+        assertTrue("the gated download never started", firstByte.await(10L, TimeUnit.SECONDS));
+        assertFalse("nothing is at the final name while the transfer runs", cached.isFile());
+
+        mm.removeFromCache(cached);
+        release.countDown();
+        tick.join(20_000L);
+
+        assertEquals("the removal reached nothing, so the first transfer completed and landed it",
+                2, opens.get());
+        assertTrue("the refused transfer has to surface as a failure, not as a silent skip",
+                tickFailure.get() != null || !listener.exceptions.isEmpty());
+        Throwable failure = tickFailure.get() != null ? tickFailure.get() : listener.exceptions.get(0);
+        while (!(failure instanceof MediaDownloadFailedException) && failure.getCause() != null) {
+            failure = failure.getCause();
+        }
+        // Failing WITH a cause is part of the contract: a cause-less MediaDownloadFailedException is the
+        // rung-failure the ladder reads as a verdict about the asset, and this is nobody's asset — it is
+        // somebody's deletion, and a verdict here would tag a healthy file on the server.
+        assertTrue("propagated without a cause: " + failure,
+                failure instanceof MediaDownloadFailedException && failure.getCause() != null);
+        for (File child : cacheDir.listFiles()) {
+            assertFalse("part left behind: " + child.getName(), child.getName().contains(".part-"));
+        }
+    }
+
+    /**
+     * A part's name is deliberately outside {@link MediaCacheManager}'s ownership pattern — that is what
+     * keeps eviction from picking a half-written download as a victim — and {@code ensureSpace} is the only
+     * sweep this app has. Together they mean an orphan from a killed process is invisible to every
+     * reclamation path forever, on a partition this app's own cache already fills.
+     */
+    @Test
+    public void aPartLeftByADeadProcessIsSweptBeforeTheNextDownloadReservesSpace() throws Exception {
+        FakeBackend a = backendA(1);
+        FakeListener listener = new FakeListener();
+        MediaManager mm = manager(Arrays.asList(a), listener, 7L);
+        mm.prefetchEnabled = false;
+        File cacheDir = tmp.newFolder("cache");
+        File orphan = new File(cacheDir, "01234567-89ab-cdef-0123-456789cccc03.jpg.part-99");
+        Files.write(orphan.toPath(), "half a photo".getBytes(StandardCharsets.UTF_8));
+
+        mm.showNextImageLocked(cacheDir, tmp.newFolder("uploads"), directPoster, false);
+
+        assertFalse("an orphaned part survived every path that could reclaim it", orphan.exists());
+        assertEquals(1, listener.displayedKeys.size());
+    }
+
+    /**
+     * The same sweep has to spare a part that belongs to a transfer in flight, and the only thing deciding
+     * that is the registry — the name looks identical. Asked per child rather than against a snapshot of the
+     * values, because a part that registered after the snapshot is still somebody's live download.
+     */
+    @Test
+    public void theSweepSparesAPartThatIsStillRegistered() throws Exception {
+        FakeBackend a = backendA(1);
+        FakeListener listener = new FakeListener();
+        MediaManager mm = manager(Arrays.asList(a), listener, 7L);
+        mm.prefetchEnabled = false;
+        File cacheDir = tmp.newFolder("cache");
+        File live = new File(cacheDir, "01234567-89ab-cdef-0123-456789dddd06.jpg.part-7");
+        File orphan = new File(cacheDir, "01234567-89ab-cdef-0123-456789ffff07.jpg.part-8");
+        Files.write(live.toPath(), "still arriving".getBytes(StandardCharsets.UTF_8));
+        Files.write(orphan.toPath(), "nobody owns me".getBytes(StandardCharsets.UTF_8));
+        MediaManager.registerPart(live);
+
+        mm.showNextImageLocked(cacheDir, tmp.newFolder("uploads"), directPoster, false);
+
+        assertTrue("the sweep deleted a part a transfer was registered as writing", live.exists());
+        assertFalse("the sweep left an orphan it should have reclaimed", orphan.exists());
+    }
+
+    /**
+     * Two attempts can be fetching one asset at once — the rotation worker and {@code media-prefetch} — and a
+     * privacy deletion has to reach <b>both</b> parts. Keying the registry by the cache name let the second
+     * registration overwrite the first, so one unlink later the survivor's rename landed the bytes the
+     * operator had asked this frame to stop holding.
+     */
+    @Test
+    public void everyPartStreamingTowardOneCacheNameIsRemovedWithIt() throws Exception {
+        FakeBackend a = backendA(1);
+        FakeListener listener = new FakeListener();
+        MediaManager mm = manager(Arrays.asList(a), listener, 7L);
+        mm.prefetchEnabled = false;
+        File cacheDir = tmp.newFolder("cache");
+        mm.showNextImageLocked(cacheDir, tmp.newFolder("uploads"), directPoster, false);
+
+        String id = "01234567-89ab-cdef-0123-456789eeee05";
+        File first = new File(cacheDir, id + ".jpg.part-1");
+        File second = new File(cacheDir, id + ".jpg.part-2");
+        Files.write(first.toPath(), "half a photo".getBytes(StandardCharsets.UTF_8));
+        Files.write(second.toPath(), "the other half".getBytes(StandardCharsets.UTF_8));
+        MediaManager.registerPart(first);
+        MediaManager.registerPart(second);
+
+        mm.removeFromCache(new File(cacheDir, id + ".jpg"));
+
+        assertFalse("the first in-flight part outlived a deletion of its cache name", first.exists());
+        assertFalse("the second in-flight part outlived a deletion of its cache name", second.exists());
+    }
+
+    /**
+     * A failure-path unlink is about the bytes this attempt wrote, and nothing else. Once the sidecar names
+     * another digest the ownership of that name has moved, and an unlink keyed only on the name is how a
+     * sibling attempt ends up handing the display path a {@code File} that no longer exists.
+     *
+     * <p>The third case is the one that keeps the guard from becoming a way for bad bytes to stay cached: no
+     * sidecar means no proof either way, and no-proof deletes.
+     */
+    @Test
+    public void aFailurePathDoesNotDeleteBytesAnotherAttemptNowOwns() throws Exception {
+        File cacheDir = tmp.newFolder("cache");
+        File cached = new File(cacheDir, "01234567-89ab-cdef-0123-456789aaaa08.jpg");
+        Files.write(cached.toPath(), "somebody else's bytes".getBytes(StandardCharsets.UTF_8));
+        MediaIntegrity.writeSidecar(cached, "deadbeef");
+
+        assertFalse("the sidecar names another attempt's digest",
+                MediaManager.cacheStillOurs(cached, new byte[]{1, 2, 3}));
+        assertTrue("a refusal must not have removed the file it was refusing about", cached.isFile());
+
+        byte[] ours = MediaIntegrity.sha1Of(cached);
+        MediaIntegrity.writeSidecar(cached, MediaIntegrity.toHex(ours));
+        assertTrue("our own digest under the same name is still ours to remove",
+                MediaManager.cacheStillOurs(cached, ours));
+
+        File untracked = new File(cacheDir, "01234567-89ab-cdef-0123-456789bbbb09.jpg");
+        Files.write(untracked.toPath(), "no sidecar".getBytes(StandardCharsets.UTF_8));
+        assertTrue("an untracked file stays removable, or an incompatible original would never leave",
+                MediaManager.cacheStillOurs(untracked, new byte[]{9}));
+    }
+
     /** Minimal ISO 14496-12 ftyp box with major brand {@code heic} (16 bytes). */
-    private static byte[] heicFtypBytes() {
-        byte[] b = new byte[16];
+    private static byte[] heicFtypBytes() {        byte[] b = new byte[16];
         b[3] = 16; // big-endian box size 0x00000010
         putFourCc(b, 4, "ftyp");
         putFourCc(b, 8, "heic");

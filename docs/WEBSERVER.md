@@ -661,6 +661,19 @@ hours, while 400 lines from the same frame covered 26 minutes. That gap is the w
 prints a span instead of a count — a reader who sees only `400 lines` will assume it means *everything*,
 which is exactly the assumption that made three watchdog restarts look like they never happened.
 
+**That 26-minute figure has a second producer, and it was not the light sensor.** Measured on the Kitchen
+EO1 (2026-12-03, release 21): `/log/file`'s 200-line window spanned **5.5 minutes** — a quarter of the
+~13 minutes logcat holds, which inverts the rule that sends an operator to the file — and all 200 lines
+were `video: rendering start extra=0`, ~40 a minute out of `MediaPlayer.onInfo`; inside a report's
+400-line window it was 213 lines. The events themselves say nothing but log, so `VideoInfoReport` now
+counts a *repeat* within one display attempt instead of writing it, and puts the count on the record as one
+`video renderer restarts` row above whatever the video paths write next — count, span in seconds, and the
+media-clock range it covered (`pos 3368-56096`), which is a rate measurement of the pipeline taken from
+inside the player rather than from a draw pass. A window that earns no line at all is bounded by a
+15-minute heartbeat, so silence has a stated ceiling rather than an open end: the row's `over Ns` is the
+interval it summarises. None of that moves the ceilings above — the retention is still two halves, and a
+report whose stated window begins later than the question is still not evidence that nothing older happened.
+
 **`/log/file` reads only the live half, by design.** That is not the gap above still being open. The
 route is an interactive tail of the file being written *right now*; the report is the archival artifact
 whose honesty this section is about. `AppLogger.tailFile(int)` is `synchronized` on the monitor every
