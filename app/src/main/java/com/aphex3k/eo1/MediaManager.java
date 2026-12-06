@@ -96,9 +96,11 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
      * which is the mutual exclusion the sentence above actually describes.
      *
      * <p>Every taker is therefore bounded by filesystem work: {@link #acquireRemoteFile} (one rename),
-     * {@link #dropCachedAsset} (a directory walk and two unlinks), {@link #removeFromCache} (one unlink, plus
-     * the registered part). Order is always outer-first, never the reverse: no site may take this lock and
-     * then block on anything that wants it.
+     * {@link #dropCachedAsset} (a directory walk and two unlinks), {@link #removeFromCache} and
+     * {@link #deleteCachedFile} (one unlink each, plus the registered part where there is one). Order is
+     * always outer-first, never the reverse: no site may take this lock and then block on anything that wants
+     * it — which is also why the digest comparison that decides ownership ({@link #cacheStillOurs}) reads a
+     * 40-byte sidecar rather than re-hashing the file under the lock.
      */
     private static final ReentrantLock downloadMutex = new ReentrantLock();
 
