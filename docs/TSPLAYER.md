@@ -435,7 +435,7 @@ To force MediaPlayer only: set `buildConfigField "boolean", "USE_TSPLAYER", "fal
   the dump grants anyone else write.
   It is therefore benign and unreachable from here — a denied `open()` changes no per-frame work — but
   it is the line an operator will point at when a stutter report says "the log files show exceptions",
-  and it is not the stutter. What the loop seam (`VideoLoopSeamRule`) was doing on that frame is
+  and it is not the stutter. What the loop seam (`VideoLoopSeamRule`, since retired along with the position poll that fed it — the rule seeking a running player is now understood as part of the stall rather than its measurement) was doing on that frame is
   documented in the code and in PR #106: across the one lap ever sampled at its tail, about 5.9 s of wall
   passed in which the media clock advanced 255 ms — roughly 0.04x, against 1.00x through the body of the
   same lap. **Whether the panel held a frozen picture during that interval has never been observed**, and
