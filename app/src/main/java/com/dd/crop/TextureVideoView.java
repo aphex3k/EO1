@@ -71,10 +71,17 @@ public class TextureVideoView extends TextureView implements TextureView.Surface
     private boolean mIsVideoPrepared;
     private boolean mIsPlayCalled;
 
-    // Wall clock of the last frame this view actually composited, 0 until one arrives. This is the only
+    // Uptime of the last frame this view actually composited, 0 until one arrives. This is the only
     // evidence the app can get that pixels reached the screen: a player that reports a position and an
     // error-free prepare while painting nothing leaves every other signal looking healthy.
-    private volatile long mLastFrameAtMs;
+    //
+    // Monotonic, and deliberately not the wall clock. The one reader that turns this into a number asks how
+    // long ago a frame arrived, and that question is decided by a threshold: a forward clock correction
+    // would make the answer exceed it and hand a healthy clip to the freeze rung (which degrades it to a
+    // still and remembers it as render-silent for the process), while a backward one would make the answer
+    // negative and hide a real freeze. These frames run no time sync, so both corrections happen. See
+    // FrameGapWindow's clock contract, which is the same rule for the same reason.
+    private volatile long mLastFrameAtElapsed;
 
     // Spacing between the buffers behind that stamp. The stamp alone says only when the last one
     // arrived, so it cannot separate a long interval with nothing new on the surface from a clip that
@@ -189,7 +196,7 @@ public class TextureVideoView extends TextureView implements TextureView.Surface
         mVideoRotation = 0;
         mVideoWidth = 0;
         mVideoHeight = 0;
-        mLastFrameAtMs = 0L;
+        mLastFrameAtElapsed = 0L;
         mFrameGaps.reset();
         // MediaPlayer.reset() drops the surface along with everything else, so the next bind is a genuine
         // re-attachment rather than the repeat this method's other caller keeps trying to avoid.
@@ -645,17 +652,19 @@ public class TextureVideoView extends TextureView implements TextureView.Surface
 
     @Override
     public void onSurfaceTextureUpdated(@NonNull SurfaceTexture surface) {
-        // Runs on every composited frame: no allocation, nothing that can throw, no lock.
+        // Runs on every composited frame: no allocation, nothing that can throw, no lock, one clock read.
         //
-        // Two clocks on purpose. The age stamp wants the wall clock, because /state and the diagnostics
-        // report compare it against other wall-clock times; the spacing wants a monotonic one, because
-        // these frames run no time sync and a forward correction would land in the retained maximum as
-        // a stutter that never happened. See FrameGapWindow's clock contract.
+        // One clock, monotonic, shared by both uses. The age and the spacing answer different questions —
+        // when the last buffer arrived, and how far apart they came — but neither wants the wall clock,
+        // because both are compared against a threshold and these frames run no time sync, so a correction
+        // would land in either as a stall that never happened (or hide one that did). Taking the stamp once
+        // also means the two numbers cannot describe two different instants.
+        // See FrameGapWindow's clock contract.
         // Deliberately unguarded, unlike the visibility paths: a frame cannot reach a surface before
         // the view is attached and drawn, so mFrameGaps is initialised here by construction. Adding a
         // null test would imply a hazard that does not exist on this path.
-        mLastFrameAtMs = System.currentTimeMillis();
-        mFrameGaps.recordFrame(SystemClock.elapsedRealtime());
+        mLastFrameAtElapsed = SystemClock.elapsedRealtime();
+        mFrameGaps.recordFrame(mLastFrameAtElapsed);
     }
 
     @Override
@@ -696,11 +705,19 @@ public class TextureVideoView extends TextureView implements TextureView.Surface
     }
 
     /**
-     * @return wall-clock milliseconds of the last frame composited into this view's surface, or 0 when
-     *         no frame has arrived since the current data source was set
+     * How long ago a buffer reached this view's draw pass.
+     *
+     * <p>The age is computed here rather than handed out as a stamp on purpose: every caller wants the
+     * interval, and a caller that subtracts from a stamp gets to choose the clock — which is exactly how a
+     * wall/monotonic mix would come back after this fix. {@code 0} is a legitimate age (a frame arrived this
+     * instant), so {@code -1} carries "no frame", never zero.
+     *
+     * @return milliseconds since the last composited frame, or -1 when none has arrived since the current
+     *         data source was set
      */
-    public long getLastFrameAtMs() {
-        return mLastFrameAtMs;
+    public long getLastFrameAgeMs() {
+        long at = mLastFrameAtElapsed;
+        return at == 0L ? -1L : SystemClock.elapsedRealtime() - at;
     }
 
 

@@ -479,7 +479,14 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     private File videoPaintFile;
     private WeakReference<MainActivity> videoPaintActivityReference;
     private DisplayStage videoPaintStage = DisplayStage.ORIGINAL;
-    private long videoPaintStartMs;
+    /**
+     * When this attempt's paint window opened, on the uptime clock — like every other interval this app
+     * decides on. The name carries the clock because the value bounds a verdict: a window measured against
+     * the wall clock would let one forward correction expire a healthy clip's deadline early — and the rung
+     * that fires is {@link RenderSilentVerdict}, not a log line — while a backward one would hold the poll
+     * open past the timeout for no reason. Neither direction is what the field claims to measure.
+     */
+    private long videoPaintStartElapsedMs;
     /** Latched once a frame of this attempt is on screen, so a later freeze is not a never-painted. */
     private volatile boolean videoPaintProduced;
     /** Whether the photo underneath has been stepped aside yet for this attempt. */
@@ -498,7 +505,8 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
      * than granting one, and it is stated here because the name says "at arm".
      */
     private volatile int videoPaintPositionAtArmMs = -1;
-    private long videoPaintPausedMs;
+    /** When an unpainted attempt was parked, on the same clock as {@link #videoPaintStartElapsedMs}. */
+    private long videoPaintPausedElapsedMs;
     /** True after Immich slideshow / MQTT / version check have been started for this resume. */
     private boolean coreLoopStarted = false;
     /**
@@ -3378,9 +3386,9 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             writeVideoRow("watchdog skipped (no asset id)");
             return;
         }
-        // TsPlayer's .so offers no per-frame callback, so getLastFrameAtMs() is a constant 0 there and
-        // every clip would read as frozen after the threshold. TsVideoView owns its own health via the
-        // native status poll; arming this look on that engine would only ever be a false positive.
+        // TsPlayer's .so offers no per-frame callback, so getLastFrameAgeMs() answers NO_FRAME there for
+        // every clip, and the guard below would reschedule this look forever. TsVideoView owns its own
+        // health via the native status poll; arming this on that engine would only ever be a false positive.
         if (videoPlayer == tsPlayerController) {
             writeVideoRow("watchdog skipped (TsPlayer)");
             return;
@@ -3452,16 +3460,21 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             return;
         }
 
-        long frameAtMs = videoPlayer.getLastFrameAtMs();
-        if (frameAtMs <= 0L) {
+        // One reading, one clock, one name. The age arrives already subtracted, from the same monotonic
+        // stamp the spacing uses, because this value decides an outcome: off the wall clock a forward
+        // correction would spend the freeze rung on a clip that was painting fine — and then degrade it to a
+        // still, for the whole process — while a backward one would read negative and hide a freeze that was
+        // real. These frames run no time sync. It is also read once now rather than re-derived at each of
+        // the three lines below, which let one sentence disagree with the next about a stamp that had moved.
+        long frozenForMs = videoPlayer.getLastFrameAgeMs();
+        if (frozenForMs < 0L) {
             // Nothing has painted since this data source was set. That is the paint deadline's case, with
             // its own verdict and its own rung; this look exists only for a clip that was painting and
-            // stopped. An engine with no per-frame signal reports 0 forever, and is skipped at arm.
+            // stopped. An engine with no per-frame signal reports no record forever, and is skipped at arm.
             scheduleVideoWatchdogCheck();
             return;
         }
 
-        long frozenForMs = System.currentTimeMillis() - frameAtMs;
         if (frozenForMs < VIDEO_STALL_THRESHOLD_MS) {
             // Frames are arriving. The next freeze is a new episode, so the once-per-episode latch clears
             // here and nowhere else.
@@ -3486,11 +3499,11 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             return;
         }
 
-        writeVideoRow("frame freeze persists after " + (System.currentTimeMillis() - frameAtMs)
+        writeVideoRow("frame freeze persists after " + frozenForMs
                 + "ms — degrading to its still, and telling no server about it");
         cancelVideoWatchdog();
         noteDisplayFailure(assetId, "no composited frame within "
-                + (System.currentTimeMillis() - frameAtMs) / 1000L + "s stage=" + stage
+                + frozenForMs / 1000L + "s stage=" + stage
                 + " on " + (file != null ? file.getName() : "?")
                 + " — it painted before, so this says nothing about the file");
         if (fallbackTsPlayerToMediaPlayer(assetId, file, activityReference, stage)) {
@@ -4183,7 +4196,8 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             // noticed — printing it unguarded asserts a composited frame for exactly the failure the latch
             // exists to catch, in the report an operator quotes after a power-cycle.
             boolean paintSignal = !VideoEngineReport.TS_PLAYER.equals(shown.engine);
-            long lastFrameAtMs = paintSignal && compositing != null ? compositing.getLastFrameAtMs() : 0L;
+            long lastFrameAgeMs = paintSignal && compositing != null
+                    ? compositing.getLastFrameAgeMs() : VideoPlayerController.NO_FRAME;
             boolean painted = paintSignal && videoPaintProduced;
             // Worst frame spacing this engine recorded for the clip in hand. Read under exactly the same
             // discipline as the stamp above, on the same controller, so the two cannot describe different
@@ -4197,8 +4211,8 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
                 sb.append(" paintSignal=").append(paintSignal)
                         .append(" painted=").append(painted)
                         .append(" lastFrame=")
-                        .append(lastFrameAtMs == 0L ? "never"
-                                : ((now - lastFrameAtMs) / 1000L) + "s ago")
+                        .append(lastFrameAgeMs < 0L ? "never"
+                                : (lastFrameAgeMs / 1000L) + "s ago")
                         .append(" maxFrameGap=")
                         .append(maxFrameGapMs < 0 ? "none" : maxFrameGapMs + "ms");
             } else {
@@ -4949,9 +4963,9 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         videoPaintActivityReference = activityReference;
         videoPaintStage = stage;
         videoPaintRecord = record;
-        videoPaintStartMs = System.currentTimeMillis();
+        videoPaintStartElapsedMs = android.os.SystemClock.elapsedRealtime();
         // An engine with no per-frame proof cannot fail this check, and must not be watched by it:
-        // getLastFrameAtMs() is a constant 0 there, so arming the poll would spend 12 seconds and then
+        // getLastFrameAgeMs() is NO_FRAME there forever, so arming the poll would spend 12 seconds and then
         // descend the ladder on every TsPlayer display. The photo was already stepped aside at
         // prepared, which is the whole of what this check can say about that engine.
         videoPaintProduced = !controller.supportsPaintSignal();
@@ -5022,7 +5036,7 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         handler.removeCallbacks(videoPaintRunnable);
         videoPaintRunnable = null;
         videoPaintAwaitingResume = !videoPaintProduced;
-        videoPaintPausedMs = System.currentTimeMillis();
+        videoPaintPausedElapsedMs = android.os.SystemClock.elapsedRealtime();
     }
 
     /** Puts an unpainted attempt back on the clock, with the parked time deducted from its budget. */
@@ -5034,7 +5048,10 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         if (videoPaintAssetId.isEmpty() || !videoPaintAssetId.equals(activeVideoAssetId)) {
             return;
         }
-        videoPaintStartMs += System.currentTimeMillis() - videoPaintPausedMs;
+        // The parked span is subtracted as a duration, so both ends must be on the clock the poll itself
+        // runs on: `Handler.postDelayed` counts down uptime, and until this line agreed with it the budget
+        // was rebased against one clock while the callbacks fired on another.
+        videoPaintStartElapsedMs += android.os.SystemClock.elapsedRealtime() - videoPaintPausedElapsedMs;
         // turnScreenOn restores only {@code lastVisibleView}, and an attempt that has not painted is
         // still holding the photo — so the surface would come back INVISIBLE, compose nothing, and the
         // deadline would spend itself on our own visibility bookkeeping rather than on the clip.
@@ -5078,14 +5095,16 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             pauseVideoPaintPoll();
             return;
         }
-        long frameAtMs = videoPlayer.getLastFrameAtMs();
-        if (frameAtMs > 0L) {
+        // A non-negative age is the question this branch asks — has any buffer reached the surface for this
+        // data source — and it is the same reading the freeze look compares against a threshold. NO_FRAME is
+        // the only negative, so this cannot be confused with "a frame arrived 0 ms ago".
+        long frameAgeMs = videoPlayer.getLastFrameAgeMs();
+        if (frameAgeMs >= 0L) {
             if (!videoPaintProduced) {
                 videoPaintProduced = true;
-                Log.i(TAG, "video: first frame after " + (System.currentTimeMillis() - videoPaintStartMs)
-                        + "ms asset=" + assetId);
-                writeVideoRow("painted after "
-                        + (System.currentTimeMillis() - videoPaintStartMs) + "ms");
+                long since = android.os.SystemClock.elapsedRealtime() - videoPaintStartElapsedMs;
+                Log.i(TAG, "video: first frame after " + since + "ms asset=" + assetId);
+                writeVideoRow("painted after " + since + "ms");
             }
             if (!videoPaintRevealed && !revealVideoSurface(videoPlayer.getView(), videoPaintRecord)) {
                 // Refused, which means another display owns the wall and this obligation is finished with.
@@ -5098,7 +5117,7 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             cancelVideoPaintWatchdog();
             return;
         }
-        long waitedMs = System.currentTimeMillis() - videoPaintStartMs;
+        long waitedMs = android.os.SystemClock.elapsedRealtime() - videoPaintStartElapsedMs;
         if (waitedMs < VIDEO_PAINT_TIMEOUT_MS) {
             scheduleVideoPaintCheck();
             return;
@@ -5952,9 +5971,9 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         }
 
         @Override
-        public long lastFrameAtMs() {
+        public long lastFrameAgeMs() {
             VideoPlayerController active = videoPlayer;
-            return active == null ? 0L : active.getLastFrameAtMs();
+            return active == null ? VideoPlayerController.NO_FRAME : active.getLastFrameAgeMs();
         }
 
         @Override

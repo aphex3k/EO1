@@ -77,7 +77,13 @@ public final class VideoStateJson {
 
         boolean painted();
 
-        long lastFrameAtMs();
+        /**
+         * Milliseconds since the last composited frame, or {@link VideoPlayerController#NO_FRAME} when this
+         * engine cannot see frames or none has arrived for the data source in hand. An age rather than a
+         * stamp so that this builder cannot choose a clock to subtract from — see
+         * {@link VideoPlayerController#getLastFrameAgeMs()}.
+         */
+        long lastFrameAgeMs();
 
         /**
          * Spacing of the two most recent composited frames and the worst since this source was set, in the
@@ -259,8 +265,10 @@ public final class VideoStateJson {
         int maxFrameGapMs = FrameGapWindow.NO_GAP;
         if (paintSignal) {
             painted = probe.painted();
-            long lastFrameAtMs = probe.lastFrameAtMs();
-            lastFrameAgeMs = lastFrameAtMs > 0L ? (System.currentTimeMillis() - lastFrameAtMs) : -1L;
+            // Already an age, already on the uptime clock — the two properties a reader judges this number by,
+            // and neither of them this builder's to decide. Subtracting the wall clock from a stamp used to
+            // make a corrected clock look like a frame that had stopped painting.
+            lastFrameAgeMs = probe.lastFrameAgeMs();
             // One load, two decodes. Two getter calls would be two samples of a value that a surface reset
             // can clear between them, and nothing downstream could tell: the reset changes neither the panel
             // record nor which controller is compositing, so the ownership re-check below accepts the pair.

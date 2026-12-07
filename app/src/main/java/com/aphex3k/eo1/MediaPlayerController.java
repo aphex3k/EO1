@@ -111,8 +111,8 @@ public class MediaPlayerController implements VideoPlayerController {
     }
 
     @Override
-    public long getLastFrameAtMs() {
-        return videoView.getLastFrameAtMs();
+    public long getLastFrameAgeMs() {
+        return videoView.getLastFrameAgeMs();
     }
 
     @Override

@@ -49,8 +49,8 @@ public class VideoStateJsonTest {
         }
 
         @Override
-        public long lastFrameAtMs() {
-            throw new AssertionError("asked a released player for its last composited frame");
+        public long lastFrameAgeMs() {
+            throw new AssertionError("asked a released player how long since its last composited frame");
         }
 
         @Override
@@ -433,7 +433,9 @@ public class VideoStateJsonTest {
         }
         JsonObject video = VideoStateJson.build(videoOnScreen(), frame(), new AnsweringProbe());
         assertTrue(video.has("painted"));
-        assertTrue(video.has("lastFrameAgeMs"));
+        assertEquals("the age must be the number the engine measured, on the engine's clock — this builder "
+                + "subtracts nothing, from nothing, ever",
+                AnsweringProbe.FRAME_AGE_MS, video.get("lastFrameAgeMs").getAsLong());
         assertTrue(video.has("durationMs"));
         assertTrue(video.has("positionMs"));
     }
@@ -518,6 +520,14 @@ public class VideoStateJsonTest {
 
     /** A probe that answers, for the cases where a clip really is up. */
     private static class AnsweringProbe implements VideoStateJson.PlayerProbe {
+        /**
+         * An age, not a timestamp — the engine does the subtracting now, on its own clock, so nothing in the
+         * builder gets to choose a clock at all. Kept well below a minute so a value that had been differenced
+         * against {@code System.currentTimeMillis()} (which is what this returned until the arithmetic moved
+         * into the view) would land nowhere near it.
+         */
+        static final long FRAME_AGE_MS = 137L;
+
         /** Flip it to model a rotation landing mid-document. */
         boolean stale;
 
@@ -532,8 +542,8 @@ public class VideoStateJsonTest {
         }
 
         @Override
-        public long lastFrameAtMs() {
-            return WHEN;
+        public long lastFrameAgeMs() {
+            return FRAME_AGE_MS;
         }
 
         @Override
