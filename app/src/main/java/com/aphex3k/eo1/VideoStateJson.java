@@ -50,6 +50,8 @@ public final class VideoStateJson {
         public String panelShape;
         public String frameOrientation;
         public int tsFallbacks;
+        /** Which media stack the ROM chose — a frame fact, captured once at startup. */
+        public String playerImpl = MediaRuntime.PLAYER_UNKNOWN;
         public boolean debugBuild;
     }
 
@@ -186,6 +188,10 @@ public final class VideoStateJson {
         // The number the aspect rule decided against, whatever is on the panel. An "unmeasured" here is
         // the only thing that separates a working rule from a dark one.
         video.addProperty("panelShape", frame.panelShape == null ? "unmeasured" : frame.panelShape);
+        // Which media stack the ROM plays through: a property of the machine, read once at startup, and
+        // emitted whether or not a clip is up — it is one of the two inputs that decide what a silent
+        // position means (NoFrameEvidence), and a report has to be readable after the player is gone.
+        video.addProperty("playerImpl", frame.playerImpl);
 
         if (!onScreen) {
             // Nothing below this line may be emitted, because every field beneath it is a measurement of
@@ -216,6 +222,9 @@ public final class VideoStateJson {
         if (clip.codec != null) {
             video.addProperty("codec", clip.codec);
         }
+        // "yes" / "none" / "unread", never a bare 0-or-1: whether the file carries a sound track is the
+        // other half of that same discrimination, and unknown is not the same claim as none.
+        video.addProperty("audioTrack", NoFrameEvidence.describeAudio(clip.audioTrack));
         addMeasured(video, "fpsMilli", clip.fpsMilli);
         addMeasured(video, "avgFrameBytes", clip.avgFrameBytes);
         addMeasured(video, "peakFrameBytes", clip.peakFrameBytes);

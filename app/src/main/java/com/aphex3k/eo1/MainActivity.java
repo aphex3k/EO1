@@ -181,6 +181,8 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     private boolean preferTsPlayer;
     /** The three inputs to {@link #preferTsPlayer}, kept so /state can show how it was decided. */
     private String tsSilicon = VideoSilicon.UNKNOWN;
+    /** Which media stack this ROM plays through; {@code unknown} when the property could not be read. */
+    private String mediaPlayerImpl = MediaRuntime.PLAYER_UNKNOWN;
     private String tsGateAxis = "model:denied";
     private boolean tsModelAllows;
     private boolean tsAllowed;
@@ -697,6 +699,10 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         this.tsSilicon = VideoSilicon.classify(Build.HARDWARE, Build.BOARD, tsBoardPlatform);
         this.tsAllowed = VideoSilicon.allowsTsPlayer(tsSilicon, tsModelAllows);
         this.tsGateAxis = VideoSilicon.decidingAxis(tsSilicon, tsModelAllows);
+        // Read once, here, for the same reason the silicon is: it is a hidden-class property read, and a
+        // display path that reached for it every attempt would be adding reflective work to the thread that
+        // has to draw. It is also the fact that decides what a silent position means (NoFrameEvidence).
+        this.mediaPlayerImpl = MediaRuntime.playerImplementation();
 
         mediaPlayerController = new MediaPlayerController(mediaPlayerVideoView);
         tsPlayerController = new TsPlayerController(tsVideoView);
@@ -4533,7 +4539,7 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         return new VideoRoutingDecision(allowTs, engineWord,
                 new PanelDisplay.ClipFacts(rotation, width, height, codec,
                         probe.stats.fpsMilli, probe.stats.avgFrameBytes, probe.stats.peakFrameBytes,
-                        probe.stats.bitRateBps, probe.stats.durationMs),
+                        probe.stats.bitRateBps, probe.stats.durationMs, probe.audioTrack),
                 // The measurement only. The compositor is appended when the sentence is rendered, from the
                 // record that carries it, so an engine handover later in the attempt cannot leave the board
                 // saying "-> TsPlayer" beside engine=MediaPlayer.
@@ -5107,10 +5113,18 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         final int positionNowMs = activePositionMs();
         final RenderSilentVerdict.Decision verdict = RenderSilentVerdict.decide(
                 stage == DisplayStage.FALLBACK, videoPaintPositionAtArmMs, positionNowMs);
+        // The two facts that make a silent position mean something, taken from the record this attempt
+        // adopted rather than from a fresh read: which media stack the ROM chose (a startup property,
+        // never re-read on a display path) and whether this file has audio to anchor a clock with. Without
+        // them this line is three different diagnoses wearing one number — see NoFrameEvidence.
+        PanelDisplay shown = videoPaintRecord;
+        int audioTrack = shown != null && shown.clip != null
+                ? shown.clip.audioTrack : VideoHeaderProbe.Probe.AUDIO_UNKNOWN;
         noteDisplayFailure(assetId, "no frame within " + VIDEO_PAINT_TIMEOUT_MS / 1000L
                 + "s stage=" + stage + " pos=" + positionNowMs
                 + " on " + (file != null ? file.getName() : "?")
-                + " — " + RenderSilentVerdict.explain(verdict, videoPaintPositionAtArmMs, positionNowMs));
+                + " — " + RenderSilentVerdict.explain(verdict, videoPaintPositionAtArmMs, positionNowMs)
+                + NoFrameEvidence.explain(mediaPlayerImpl, audioTrack, positionNowMs));
         cancelVideoPaintWatchdog();
         if (activityReference == null || activityReference.get() == null) {
             return;
@@ -5833,6 +5847,7 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         frameFacts.tsLibraryLoaded = tsLibraryLoaded;
         frameFacts.tsLoadError = tsLoadError;
         frameFacts.tsSilicon = tsSilicon;
+        frameFacts.playerImpl = mediaPlayerImpl;
         frameFacts.modelProfile = platform();
         frameFacts.tsModelAllows = tsModelAllows;
         frameFacts.tsGateAxis = tsGateAxis;

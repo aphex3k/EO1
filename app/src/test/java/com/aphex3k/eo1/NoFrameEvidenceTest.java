@@ -1,0 +1,144 @@
+package com.aphex3k.eo1;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+
+import org.junit.Test;
+
+/**
+ * The reading rules for a video display that produced no frame, stated as a table.
+ *
+ * <p>Pinned because the same line — {@code no frame within 12s … pos=0} — has been read as one diagnosis on
+ * this repository's own hardware twice, and the two readings point at different halves of the system. A
+ * measured {@code pos=0} on the Kitchen EO1 (2026-12-06, release 23, 1920x1080 avc1 at 17.1 Mbps) says
+ * something different from the {@code pos=3349} rows AGENTS.md records, and which of the two a position
+ * <em>is</em> depends on a property of the ROM the media API never exposes.
+ *
+ * <p>What every row must keep doing is stating the observation and its limit rather than a cause: the app
+ * cannot see inside the codec, so a sentence that names one would be a guess with a period at the end of it.
+ */
+public class NoFrameEvidenceTest {
+
+    private static final String[] PLAYERS = new String[]{
+            MediaRuntime.PLAYER_STAGEFRIGHT, MediaRuntime.PLAYER_NUPLAYER, MediaRuntime.PLAYER_UNKNOWN};
+    private static final int[] AUDIO = new int[]{
+            VideoHeaderProbe.Probe.HAS_AUDIO, VideoHeaderProbe.Probe.NO_AUDIO,
+            VideoHeaderProbe.Probe.AUDIO_UNKNOWN};
+
+    @Test
+    public void aNegativePositionIsThePlayersRefusalNotTheClips() {
+        for (String player : PLAYERS) {
+            for (int audio : AUDIO) {
+                assertEquals(NoFrameEvidence.SHAPE_UNANSWERABLE,
+                        NoFrameEvidence.shape(player, audio, -1));
+            }
+        }
+    }
+
+    /**
+     * The stalled-consumer shape, and the reason it is player-independent: a nonzero position is a sample
+     * that came out, whatever the field's provenance. This is the 2026-11-29 EO1 and the 2026-12-03 EO1
+     * case — clock running, picture frozen.
+     */
+    @Test
+    public void aPositivePositionMeansTheClockRanWhateverThePlayerSays() {
+        for (String player : PLAYERS) {
+            for (int audio : AUDIO) {
+                assertEquals(NoFrameEvidence.SHAPE_CLOCK_RAN,
+                        NoFrameEvidence.shape(player, audio, 792));
+                assertTrue(NoFrameEvidence.explain(player, audio, 792)
+                        .contains("the decoder is producing samples"));
+            }
+        }
+    }
+
+    /**
+     * On Stagefright the reported position is the last <em>video</em> sample's timestamp, so 0 means the
+     * video decoder emitted nothing — and the file's audio is beside the point, which is the trap: reading
+     * "no audio anchor" into it would send an operator to the wrong half of the file.
+     */
+    @Test
+    public void zeroOnStagefrightMeansNoVideoSampleAndNotAMissingAnchor() {
+        for (int audio : AUDIO) {
+            assertEquals("this player ignores the audio clock in that field, whatever the file has",
+                    NoFrameEvidence.SHAPE_NO_VIDEO_SAMPLE,
+                    NoFrameEvidence.shape(MediaRuntime.PLAYER_STAGEFRIGHT, audio, 0));
+            assertTrue(NoFrameEvidence.explain(MediaRuntime.PLAYER_STAGEFRIGHT, audio, 0)
+                    .contains("would not have shown here"));
+        }
+    }
+
+    @Test
+    public void zeroOnNuPlayerDependsOnWhetherThereWasAnythingToAnchorWith() {
+        assertEquals(NoFrameEvidence.SHAPE_UNANCHORED, NoFrameEvidence.shape(
+                MediaRuntime.PLAYER_NUPLAYER, VideoHeaderProbe.Probe.HAS_AUDIO, 0));
+        assertEquals(NoFrameEvidence.SHAPE_NO_ANCHOR_SOURCE, NoFrameEvidence.shape(
+                MediaRuntime.PLAYER_NUPLAYER, VideoHeaderProbe.Probe.NO_AUDIO, 0));
+        assertEquals("an unread track kind is not the same claim as no track",
+                NoFrameEvidence.SHAPE_ANCHOR_UNREADABLE, NoFrameEvidence.shape(
+                        MediaRuntime.PLAYER_NUPLAYER, VideoHeaderProbe.Probe.AUDIO_UNKNOWN, 0));
+    }
+
+    /** A ROM that would not say is its own answer, and must never default into one of the specific ones. */
+    @Test
+    public void anUnknownPlayerClaimsNothingSpecific() {
+        assertEquals(NoFrameEvidence.SHAPE_UNSPECIFIED,
+                NoFrameEvidence.shape(MediaRuntime.PLAYER_UNKNOWN, VideoHeaderProbe.Probe.HAS_AUDIO, 0));
+        assertTrue(NoFrameEvidence.explain(MediaRuntime.PLAYER_UNKNOWN,
+                VideoHeaderProbe.Probe.AUDIO_UNKNOWN, 0).contains("rules out nothing"));
+    }
+
+    /**
+     * Every shape has to be reachable from the table, and no shape may be reachable from a row it does not
+     * belong to. A constant nobody can produce means the classifier lost a branch, which is how the frozen
+     * {@code video.generation} field in this file's history read as a measurement.
+     */
+    @Test
+    public void theTableCoversEveryShapeAndNothingElse() {
+        java.util.Set<String> produced = new java.util.HashSet<>();
+        for (String player : PLAYERS) {
+            for (int audio : AUDIO) {
+                for (int pos : new int[]{-1, 0, 4000}) {
+                    produced.add(NoFrameEvidence.shape(player, audio, pos));
+                }
+            }
+        }
+        String[] all = new String[]{NoFrameEvidence.SHAPE_UNANSWERABLE, NoFrameEvidence.SHAPE_CLOCK_RAN,
+                NoFrameEvidence.SHAPE_NO_VIDEO_SAMPLE, NoFrameEvidence.SHAPE_UNANCHORED,
+                NoFrameEvidence.SHAPE_NO_ANCHOR_SOURCE, NoFrameEvidence.SHAPE_ANCHOR_UNREADABLE,
+                NoFrameEvidence.SHAPE_UNSPECIFIED};
+        assertEquals("a shape no input produces is a branch that went missing",
+                all.length, produced.size());
+        for (String shape : all) {
+            assertTrue("unreachable shape: " + shape, produced.contains(shape));
+        }
+    }
+
+    /**
+     * The wording rule, asserted rather than reviewed: the clause states what was seen and what cannot be
+     * ruled out, and never names a cause the app cannot observe.
+     */
+    @Test
+    public void noSentenceClaimsACauseTheAppCannotSee() {
+        for (String player : PLAYERS) {
+            for (int audio : AUDIO) {
+                for (int pos : new int[]{-1, 0, 1200}) {
+                    String line = NoFrameEvidence.explain(player, audio, pos);
+                    assertFalse(line, line.contains("corrupt"));
+                    assertFalse(line, line.contains("because the decoder"));
+                    assertFalse(line, line.contains("unsupported"));
+                    assertTrue("every reading names its inputs", line.contains("player="));
+                }
+            }
+        }
+    }
+
+    /** The three-way track kind prints three ways, with unread distinct from none in the document too. */
+    @Test
+    public void theTrackKindIsNeverCollapsedToABit() {
+        assertEquals("yes", NoFrameEvidence.describeAudio(VideoHeaderProbe.Probe.HAS_AUDIO));
+        assertEquals("none", NoFrameEvidence.describeAudio(VideoHeaderProbe.Probe.NO_AUDIO));
+        assertEquals("unread", NoFrameEvidence.describeAudio(VideoHeaderProbe.Probe.AUDIO_UNKNOWN));
+    }
+}

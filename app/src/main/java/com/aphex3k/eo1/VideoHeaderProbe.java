@@ -56,6 +56,9 @@ public final class VideoHeaderProbe {
     private static final int FOURCC_STBL = fourcc("stbl");
     private static final int FOURCC_STSD = fourcc("stsd");
     private static final int FOURCC_STSZ = fourcc("stsz");
+    private static final int FOURCC_HDLR = fourcc("hdlr");
+    private static final int FOURCC_SOUN = fourcc("soun");
+    private static final int FOURCC_VIDE = fourcc("vide");
     private static final int FOURCC_ROT = fourcc("rot ");
 
     private VideoHeaderProbe() {
@@ -69,22 +72,47 @@ public final class VideoHeaderProbe {
      * sample table.
      */
     public static final class Probe {
+        /** The file has a sound track. */
+        public static final int HAS_AUDIO = 1;
+        /** The file has tracks and none of them is a sound track. */
+        public static final int NO_AUDIO = 0;
+        /** No {@code hdlr} could be read, so the file said nothing. */
+        public static final int AUDIO_UNKNOWN = -1;
+
         public final int rotationDeg;
         public final int codedWidth;
         public final int codedHeight;
         public final String codec;
         public final StreamStats stats;
+        /**
+         * One of {@link #HAS_AUDIO}, {@link #NO_AUDIO}, {@link #AUDIO_UNKNOWN}.
+         *
+         * <p>It exists because a clip that shows no picture and no progress is <em>three</em> different
+         * faults, and the only file-side fact that tells two of them apart is whether there was ever an
+         * audio track to anchor the clock with. On Stagefright's player the reported position is the last
+         * decoded <b>video</b> sample's timestamp, so an audio-only clock cannot show up there at all; on
+         * the other player the clock is anchored by the first audio write, so "no audio track" changes what
+         * a silent position means. No media-stack handle is opened to learn it: this is the {@code hdlr}
+         * the {@code moov} already carries.
+         */
+        public final int audioTrack;
 
         public Probe(int rotationDeg, int codedWidth, int codedHeight, String codec) {
             this(rotationDeg, codedWidth, codedHeight, codec, StreamStats.UNKNOWN);
         }
 
         public Probe(int rotationDeg, int codedWidth, int codedHeight, String codec, StreamStats stats) {
+            this(rotationDeg, codedWidth, codedHeight, codec, stats, AUDIO_UNKNOWN);
+        }
+
+        public Probe(int rotationDeg, int codedWidth, int codedHeight, String codec, StreamStats stats,
+                     int audioTrack) {
             this.rotationDeg = rotationDeg;
             this.codedWidth = codedWidth;
             this.codedHeight = codedHeight;
             this.codec = codec;
             this.stats = stats != null ? stats : StreamStats.UNKNOWN;
+            this.audioTrack = audioTrack;
         }
     }
 
@@ -154,6 +182,8 @@ public final class VideoHeaderProbe {
         int width;
         int height;
         TrackStats stats;
+        /** Probe.AUDIO_UNKNOWN until a {@code hdlr} is read; then 1 for a sound track, 0 for video-only. */
+        int audioTrack = Probe.AUDIO_UNKNOWN;
     }
 
     /**
@@ -333,7 +363,32 @@ public final class VideoHeaderProbe {
         }
         int rotation = rotBox >= 0 ? rotBox
                 : (rotVideoTkhd >= 0 ? rotVideoTkhd : rotTkhd);
-        return new Probe(rotation, video.width, video.height, video.codec, StreamStats.of(video.stats));
+        return new Probe(rotation, video.width, video.height, video.codec,
+                StreamStats.of(video.stats), video.audioTrack);
+    }
+
+    /**
+     * The {@code handler_type} of the first {@code hdlr} inside this {@code mdia}, or 0 when there is none.
+     *
+     * <p>A fourcc read at a fixed offset (size, type, version+flags, pre-defined), which is what the ISO
+     * bookkeeping box costs nothing to skip. Unknown is not the same answer as "no sound track", so the
+     * caller treats 0 as "this file said nothing" and leaves the field at {@code AUDIO_UNKNOWN}.
+     */
+    private static int parseHandlerType(byte[] data, int start, int end) {
+        int off = start + 8;
+        while (off + 20 <= end) {
+            long size = u32(data, off);
+            int type = (int) u32(data, off + 4);
+            int childEnd = childEnd(data, off, size, end);
+            if (childEnd <= off || childEnd > end) {
+                return 0;
+            }
+            if (type == FOURCC_HDLR) {
+                return (int) u32(data, off + 16);
+            }
+            off = childEnd;
+        }
+        return 0;
     }
 
     /** Rotation from a trak box's tkhd (-1 when it has none), plus that track's video entry. */
@@ -352,11 +407,23 @@ public final class VideoHeaderProbe {
                 if (rotation < 0 && r >= 0) {
                     rotation = r;
                 }
-            } else if (type == FOURCC_MDIA && out.codec == null) {
-                TrackStats stats = new TrackStats();
-                parseMdia(data, off, childEnd, out, stats);
-                if (out.codec != null && out.stats == null) {
-                    out.stats = stats;
+            } else if (type == FOURCC_MDIA) {
+                // The handler is read for EVERY trak, before the "already found a video entry" test below.
+                // Walking only the first trak would report a video-only file for the common QuickTime
+                // order (sound trak first) and an audio-bearing file for the reverse, which is the one
+                // fact this field exists to establish.
+                int handler = parseHandlerType(data, off, childEnd);
+                if (handler == FOURCC_SOUN) {
+                    out.audioTrack = Probe.HAS_AUDIO;
+                } else if (handler == FOURCC_VIDE && out.audioTrack == Probe.AUDIO_UNKNOWN) {
+                    out.audioTrack = Probe.NO_AUDIO;
+                }
+                if (out.codec == null) {
+                    TrackStats stats = new TrackStats();
+                    parseMdia(data, off, childEnd, out, stats);
+                    if (out.codec != null && out.stats == null) {
+                        out.stats = stats;
+                    }
                 }
             }
             off = childEnd;
