@@ -558,7 +558,7 @@ public class TextureVideoView extends TextureView implements TextureView.Surface
      */
     public int getDuration() {
         if (mMediaPlayer == null) {
-            return 0;
+            return NO_ANSWER;
         }
         return mMediaPlayer.getDuration();
     }
@@ -568,10 +568,18 @@ public class TextureVideoView extends TextureView implements TextureView.Surface
      */
     public int getCurrentPosition() {
         if (mMediaPlayer == null) {
-            return 0;
+            // -1, not 0. A released player and a player sitting at the head of its file are different facts,
+            // and 0 collapses them: RenderSilentVerdict's `>= 0` guard reads a 0 baseline as measured, so a
+            // player that no longer exists would answer "the clock has not advanced" — the one verdict that
+            // retires a clip as render-silent. This is the same in-band-zero trap AGENTS.md records for an
+            // unprepared MediaPlayer, at the other end of the player's life.
+            return NO_ANSWER;
         }
         return mMediaPlayer.getCurrentPosition();
     }
+
+    /** What "this player cannot answer" means here, and what every caller already treats as unknown. */
+    static final int NO_ANSWER = -1;
 
     static void log(String message) {
         if (LOG_ON) {
@@ -623,6 +631,11 @@ public class TextureVideoView extends TextureView implements TextureView.Surface
             mVideoSurface = null;
         }
         mBoundTexture = null;
+        // The buffer-size memo goes with the texture, not with the data source: setDefaultBufferSize is a
+        // property of the SurfaceTexture object, and the next bind makes a new one. Leaving the memo set
+        // would let the rebind attach a surface but skip the sizing the center-crop scale depends on.
+        mBufferedWidth = 0;
+        mBufferedHeight = 0;
         mIsViewAvailable = false;
         // The surface is gone, so any interval measured across this point belongs to whichever
         // surface replaces it rather than to the clip in hand.
