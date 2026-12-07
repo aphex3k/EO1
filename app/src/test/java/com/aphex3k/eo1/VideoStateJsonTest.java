@@ -98,10 +98,6 @@ public class VideoStateJsonTest {
         frame.panelShape = "1080x1920";
         frame.frameOrientation = "portrait";
         frame.tsFallbacks = 1;
-        frame.playbackRateX100 = 100;
-        frame.playbackRateMinX100 = 95;
-        frame.playbackRateMaxX100 = 104;
-        frame.playbackRateSamples = 12;
         frame.debugBuild = true;
         return frame;
     }
@@ -209,29 +205,34 @@ public class VideoStateJsonTest {
         assertTrue(photo.get("tsSupported").getAsBoolean());
         assertTrue(photo.get("tsAvailable").getAsBoolean());
         assertTrue(photo.get("paintSignal").getAsBoolean());
-        // Debug facts about the frame itself. The rate windows are NOT here — see
-        // playbackRateIsNotReportedAsAFrameCapability.
+        // Debug facts about the frame itself.
         assertEquals(1, photo.get("tsFallbacks").getAsInt());
-        assertFalse(photo.has("playbackRateX100"));
     }
 
     /**
-     * A rate window is a measurement of one player over one attempt, not a capability of the machine.
+     * The media-clock ratio series is absent, on both panels, and stays absent.
      *
-     * <p>A clip whose timeline advances while its photograph stays visible produces real samples, and
-     * printing them beside {@code showing: image} would quote a video's playback rate as if it described the
-     * frame. The cumulative {@code tsFallbacks} counter beside them is genuinely a frame fact — engine
-     * handovers this process has made, in total — and stays.
+     * <p>Its producer was a {@code getCurrentPosition()} taken on a 2 s tick of the main looper. That call is
+     * what this branch removes — on a board with one compositing plane the poll that measures the picture
+     * competes with the draw pass that produces it — and AGENTS.md's rule for a field whose producer dies is
+     * to delete it rather than annotate it: a {@code playbackRateX100} frozen at its last value reads exactly
+     * like a clip running at 1.00x, which is the lie this file has already been caught telling once
+     * ({@code video.generation}). Liveness now travels on {@code painted} and {@code frameGapMs}, both of
+     * which come from the compositor callback and cost nothing to ask about.
      */
     @Test
-    public void playbackRateIsNotReportedAsAFrameCapability() {
+    public void theRetiredRateSeriesIsAbsentRatherThanFrozen() {
         JsonObject photo = VideoStateJson.build(
                 PanelDisplay.image("k", "/x.jpg", GEN, WHEN), frame(), new NeverAskMeAboutThePlayer());
-        assertFalse("a rate window from some player is printed over a photograph",
-                photo.has("playbackRateX100"));
-
         JsonObject video = VideoStateJson.build(videoOnScreen(), frame(), new AnsweringProbe());
-        assertEquals(100, video.get("playbackRateX100").getAsInt());
+        for (JsonObject document : new JsonObject[]{photo, video}) {
+            for (String key : new String[]{"playbackRateX100", "playbackRateMinX100",
+                    "playbackRateMaxX100", "playbackRateSamples"}) {
+                assertFalse(key + " has no producer and must not be in the document",
+                        document.has(key));
+            }
+        }
+        assertTrue("the surviving liveness signal is still there", video.has("frameGapMs"));
     }
 
     /**
@@ -298,16 +299,15 @@ public class VideoStateJsonTest {
         assertTrue(video.has("codec"));
         assertFalse("TsPlayer-internal counters stay debug-only", video.has("errors"));
         assertFalse(video.has("loopPerf"));
-        // The rate is not debug-only, and that is the whole point of this assertion pair. A lap that
-        // spends wall time without spending media happens on shipped builds; a release frame that hides
-        // its minimum is mute on the one measurement that separates a decoder at its ceiling from a
-        // consumer that stopped draining (AGENTS.md's 6 s of wall for 255 ms of media was read out of a
-        // sampler that held the number and printed none of it). Still clip-scoped, per the photo above.
-        assertTrue("a shipped frame still answers how fast its clip's clock ran",
-                video.has("playbackRateX100"));
-        assertTrue(video.has("playbackRateMinX100"));
-        assertTrue(video.has("playbackRateMaxX100"));
-        assertTrue(video.has("playbackRateSamples"));
+        // Frame spacing is not debug-only, and that is the whole point of this assertion pair. A lap that
+        // spends wall time without spending media happens on shipped builds, and the field that proves it is
+        // the one taken from the compositor rather than from a player query: a release frame that hid
+        // frameGap* would be mute on the only liveness signal this branch leaves in place. Still
+        // clip-scoped, per the photo above — which is why photo.has("frameGapMs") is false two lines up.
+        assertTrue("a shipped frame still answers whether its clip is producing pictures",
+                video.has("frameGapMs"));
+        assertTrue(video.has("frameGapMaxMs"));
+        assertTrue(video.has("painted"));
     }
 
     /**

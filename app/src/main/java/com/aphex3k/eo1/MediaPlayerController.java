@@ -42,11 +42,6 @@ public class MediaPlayerController implements VideoPlayerController {
             public boolean onError(int what, int extra) {
                 return listener.onError(what, extra);
             }
-
-            @Override
-            public boolean onInfo(int what, int extra) {
-                return listener.onInfo(what, extra);
-            }
         });
     }
 

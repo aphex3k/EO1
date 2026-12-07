@@ -4,7 +4,6 @@ import android.content.Context;
 import android.content.res.AssetFileDescriptor;
 import android.graphics.Matrix;
 import android.graphics.SurfaceTexture;
-import android.media.MediaMetadataRetriever;
 import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.SystemClock;
@@ -55,6 +54,11 @@ public class TextureVideoView extends TextureView implements TextureView.Surface
 
     private MediaPlayer mMediaPlayer;
     private Surface mVideoSurface;
+    /** The texture {@link #mVideoSurface} was made from; only a different one justifies a re-bind. */
+    private SurfaceTexture mBoundTexture;
+    /** The buffer size last pushed into the texture, so a repeat {@code onVideoSizeChanged} is inert. */
+    private int mBufferedWidth;
+    private int mBufferedHeight;
 
     private float mVideoHeight;
     private float mVideoWidth;
@@ -174,30 +178,6 @@ public class TextureVideoView extends TextureView implements TextureView.Surface
                 fillScale * videoHeight / viewHeight};
     }
 
-    private int readVideoRotation(String path) {
-        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
-        try {
-            retriever.setDataSource(path);
-            String rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
-            if (rotation != null) {
-                return Integer.parseInt(rotation);
-            }
-        } catch (Exception e) {
-            if (e.getMessage() != null) {
-                Log.d(TAG, e.getMessage());
-            }
-        } finally {
-            try {
-                retriever.release();
-            } catch (IOException e) {
-                if (e.getMessage() != null) {
-                    Log.d(TAG, e.getMessage());
-                }
-            }
-        }
-        return 0;
-    }
-
     private void initPlayer() {
         if (mMediaPlayer == null) {
             mMediaPlayer = new MediaPlayer();
@@ -211,15 +191,23 @@ public class TextureVideoView extends TextureView implements TextureView.Surface
         mVideoHeight = 0;
         mLastFrameAtMs = 0L;
         mFrameGaps.reset();
+        // MediaPlayer.reset() drops the surface along with everything else, so the next bind is a genuine
+        // re-attachment rather than the repeat this method's other caller keeps trying to avoid.
+        mBoundTexture = null;
+        mBufferedWidth = 0;
+        mBufferedHeight = 0;
         mState = State.UNINITIALIZED;
     }
 
     /**
      * Supply the display rotation (clockwise degrees, 0/90/180/270, or -1 when unknown) before
-     * {@link #setDataSource(String)}. Taken from the app's own ISOBMFF header probe — the
-     * platform MediaMetadataRetriever is unreliable on some devices — and preferred over it.
-     * Used only to pick the swapped scale factors for 90/270 content; the rotation itself is
-     * applied by the platform decoder, not by this view.
+     * {@link #setDataSource(String)}, from the app's own ISOBMFF header probe.
+     *
+     * <p>Recorded and reported, <b>not applied</b>: the platform decoder turns the frames before they reach
+     * this view, so the size it reports already carries the rotation, and feeding the angle into the scale
+     * math a second time transposes an already-aligned buffer — the 1.78x over-zoom that {@link
+     * #cropScaleFactors} documents. It stopped being an input to anything decisive long ago; it survives
+     * because a log line and {@code /state} say what the file claimed.
      */
     public void setDisplayRotation(int rotationDeg) {
         mDisplayRotationHint = rotationDeg;
@@ -233,7 +221,11 @@ public class TextureVideoView extends TextureView implements TextureView.Surface
             transformMatrix.setScale(1, 1, 0, 0);
             setTransform(transformMatrix);
 
-            mVideoRotation = mDisplayRotationHint >= 0 ? mDisplayRotationHint : readVideoRotation(path);
+            // The caller's hint and nothing else. The MediaMetadataRetriever fallback that used to sit here
+            // opened, parsed and released the file on the UI thread once per display — for a value that no
+            // longer reaches any arithmetic (see cropScaleFactors: rotation is deliberately not an input),
+            // on the one thread whose draw pass this view's frames need. An unknown hint is now simply 0.
+            mVideoRotation = Math.max(0, mDisplayRotationHint);
             mMediaPlayer.setDataSource(path);
             mIsDataSourceSet = true;
             prepare();
@@ -338,15 +330,12 @@ public class TextureVideoView extends TextureView implements TextureView.Surface
                     return false;
                 }
             });
-            mMediaPlayer.setOnInfoListener(new MediaPlayer.OnInfoListener() {
-                @Override
-                public boolean onInfo(MediaPlayer mediaPlayer, int i, int i1) {
-                    if (mListener != null) {
-                        return mListener.onInfo(i, i1);
-                    }
-                    return false;
-                }
-            });
+            // No OnInfoListener, deliberately. MediaPlayer posts every informational event to the looper of
+            // the thread that created it, and on this engine that is the thread whose draw pass releases the
+            // video buffers — so an event that decides nothing costs a queue slot per occurrence, ~40 a
+            // minute of them on a starved pipeline. What the app used to learn from it (a first-frame
+            // signal, buffering edges) it now learns from the composited-frame stamp, which is the same
+            // fact with no traffic attached.
 
             bindVideoSurface(getSurfaceTexture());
 
@@ -368,26 +357,47 @@ public class TextureVideoView extends TextureView implements TextureView.Surface
     }
 
     /**
-     * Bind MediaPlayer to the TextureView surface. When video size is known, size the
-     * SurfaceTexture buffer to native video pixels so absolute center-crop scale is correct.
+     * Bind MediaPlayer to the TextureView surface, and size the buffer to the native video pixels so the
+     * absolute center-crop scale is correct.
+     *
+     * <p><b>Re-binding a surface that is already bound is not a no-op, and is not done here.</b> The path
+     * that reaches this method most often is {@code onVideoSizeChanged}, and the version this replaces ran
+     * {@code setSurface(null)} → release → {@code new Surface(texture)} → {@code setSurface(...)} on every
+     * arrival, regardless of whether anything had changed. Handing a running player a fresh output surface
+     * makes it re-negotiate buffers mid-stream, which on the one-plane boards (an EO1, where every clip is
+     * this view) is an intervention in the pipeline whose starvation the app is trying to detect. Binding
+     * happens when there is no surface yet, or when the {@code SurfaceTexture} behind it is a different
+     * object — {@code onSurfaceTextureAvailable} and {@link #release()} are those cases. A newly-known video
+     * size on an already-bound surface still updates the buffer size, because that is a property of the
+     * texture rather than a reconnection.
      */
     private void bindVideoSurface(SurfaceTexture surfaceTexture) {
         if (!mIsViewAvailable || mMediaPlayer == null || surfaceTexture == null) {
             return;
         }
 
-        if (mVideoWidth > 0 && mVideoHeight > 0) {
-            surfaceTexture.setDefaultBufferSize((int) mVideoWidth, (int) mVideoHeight);
+        boolean sameSurface = mVideoSurface != null && surfaceTexture == mBoundTexture;
+        int width = (int) mVideoWidth;
+        int height = (int) mVideoHeight;
+        if (mVideoWidth > 0 && mVideoHeight > 0
+                && (width != mBufferedWidth || height != mBufferedHeight)) {
+            surfaceTexture.setDefaultBufferSize(width, height);
+            mBufferedWidth = width;
+            mBufferedHeight = height;
+        }
+
+        if (sameSurface) {
+            return;
         }
 
         if (mVideoSurface != null) {
             mMediaPlayer.setSurface(null);
             mVideoSurface.release();
-            mVideoSurface = null;
         }
 
         mVideoSurface = new Surface(surfaceTexture);
         mMediaPlayer.setSurface(mVideoSurface);
+        mBoundTexture = surfaceTexture;
     }
 
     /**
@@ -512,6 +522,9 @@ public class TextureVideoView extends TextureView implements TextureView.Surface
             mVideoSurface.release();
             mVideoSurface = null;
         }
+        mBoundTexture = null;
+        mBufferedWidth = 0;
+        mBufferedHeight = 0;
         mIsDataSourceSet = false;
         mIsVideoPrepared = false;
         mIsPlayCalled = false;
@@ -582,8 +595,6 @@ public class TextureVideoView extends TextureView implements TextureView.Surface
         public void onVideoEnd();
 
         public boolean onError(int what, int extra);
-
-        public boolean onInfo(int what, int extra);
     }
 
     @Override
@@ -611,6 +622,7 @@ public class TextureVideoView extends TextureView implements TextureView.Surface
             mVideoSurface.release();
             mVideoSurface = null;
         }
+        mBoundTexture = null;
         mIsViewAvailable = false;
         // The surface is gone, so any interval measured across this point belongs to whichever
         // surface replaces it rather than to the clip in hand.

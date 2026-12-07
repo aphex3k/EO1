@@ -166,6 +166,18 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
     /** Video durations keyed by asset key ("backendId:rawId"); read from the UI thread. */
     private final ConcurrentHashMap<String, Integer> videoDurationMsByKey = new ConcurrentHashMap<>();
     /**
+     * What the file's own {@code moov} said, keyed by asset key, captured at the one place that was already
+     * reading it — the source gates.
+     *
+     * <p>{@code MainActivity.routingAllowsTsPlayer} needs the same rotation and coded size to choose an
+     * engine, and used to re-open the file on the display path to get them. That is file IO on the thread
+     * whose draw pass is what releases this clip's buffers, once per display, on the board with one plane.
+     * Re-probing is still what happens when nothing is cached here (a local upload, a clip whose original
+     * was never fetched), so the cache may make the choice cheaper but never different.
+     */
+    private final ConcurrentHashMap<String, VideoHeaderProbe.Probe> videoProbeByKey =
+            new ConcurrentHashMap<String, VideoHeaderProbe.Probe>();
+    /**
      * Asset keys whose original was byte-verified as undecodable on this device (e.g. HEIF
      * content served under a .jpg name). Remembers the verdict across pool rebuilds for the
      * life of this process, so the original is downloaded once and every later rotation of
@@ -1532,8 +1544,7 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                 if (fallback) {
                     return cacheFile;
                 }
-                VideoHeaderProbe.Probe probe = asset.type == MediaType.VIDEO
-                        ? VideoHeaderProbe.probe(cacheFile) : null;
+                VideoHeaderProbe.Probe probe = rememberVideoFacts(asset, cacheFile);
                 String reason = MediaCompatibility.incompatibleReasonForFile(
                         asset.type, cacheFile, probe);
                 if (reason == null) {
@@ -1700,8 +1711,7 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                                 + cacheFile.getName(), e);
                     }
                     if (!fallback) {
-                        VideoHeaderProbe.Probe probe = asset.type == MediaType.VIDEO
-                                ? VideoHeaderProbe.probe(cacheFile) : null;
+                        VideoHeaderProbe.Probe probe = rememberVideoFacts(asset, cacheFile);
                         String reason = MediaCompatibility.incompatibleReasonForFile(
                                 asset.type, cacheFile, probe);
                         if (reason != null) {
@@ -2493,6 +2503,35 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
     }
 
     /** Duration in ms of a previously-shown video, or -1 when unknown. */
+    /**
+     * Probes an original's header once, remembers what it said for the display path, and returns the probe
+     * for the caller's own gates. Null for anything that is not a video.
+     */
+    @Nullable
+    private VideoHeaderProbe.Probe rememberVideoFacts(MediaAsset asset, File cacheFile) {
+        if (asset.type != MediaType.VIDEO) {
+            return null;
+        }
+        VideoHeaderProbe.Probe probe = VideoHeaderProbe.probe(cacheFile);
+        if (probe != null) {
+            videoProbeByKey.put(asset.key(), probe);
+        }
+        return probe;
+    }
+
+    /**
+     * The header probe taken for {@code assetKey} when its original was acquired, or null if nothing probed
+     * it. Read from the UI thread, which is the whole point: the display path asks instead of re-opening the
+     * file. A probe is immutable value data, so handing the same object to two callers changes nothing.
+     */
+    @Nullable
+    public VideoHeaderProbe.Probe cachedVideoProbe(String assetKey) {
+        if (assetKey == null) {
+            return null;
+        }
+        return videoProbeByKey.get(assetKey);
+    }
+
     public int getVideoDurationMs(String assetKey) {
         if (assetKey == null) {
             return -1;

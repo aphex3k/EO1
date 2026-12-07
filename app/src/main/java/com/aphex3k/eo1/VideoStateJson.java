@@ -50,10 +50,6 @@ public final class VideoStateJson {
         public String panelShape;
         public String frameOrientation;
         public int tsFallbacks;
-        public int playbackRateX100 = -1;
-        public int playbackRateMinX100 = -1;
-        public int playbackRateMaxX100 = -1;
-        public int playbackRateSamples;
         public boolean debugBuild;
     }
 
@@ -307,10 +303,6 @@ public final class VideoStateJson {
         // field around it looked normal; the minimum was already in the sampler's memory and reached no
         // surface. Still clip-scoped, and still only for a video: these are one player's timeline over one
         // attempt, so printing them beside `showing: image` would quote a video's rate as the frame's.
-        video.addProperty("playbackRateX100", frame.playbackRateX100);
-        video.addProperty("playbackRateMinX100", frame.playbackRateMinX100);
-        video.addProperty("playbackRateMaxX100", frame.playbackRateMaxX100);
-        video.addProperty("playbackRateSamples", frame.playbackRateSamples);
 
         addDebugFrameFields(video, frame);
 
@@ -349,12 +341,12 @@ public final class VideoStateJson {
     /**
      * Debug-only facts about the frame itself, true whatever the panel holds.
      *
-     * <p>{@code playbackRate*} deliberately is not here, and is not gated either: they are emitted on
-     * every build, but only from the clip path. Those fields are derived from one player's position over
-     * one attempt and reset when the attempt resets, which makes them a measurement of a display rather
-     * than a capability of the machine — emitted from here they would appear beside {@code showing: image}
-     * for a clip whose timeline advanced while its photograph stayed visible. {@code tsFallbacks} does
-     * belong: it counts engine handovers this process has made, in total.
+     * <p>{@code tsFallbacks} belongs here because it counts engine handovers this process has made, in
+     * total — a frame fact. The media-clock ratio series ({@code playbackRate*}) that used to be discussed
+     * in this paragraph is gone with its sampler: it was derived from a per-poll {@code getCurrentPosition()}
+     * on the UI thread, and that call is what this file's playback notes now identify as a stall source on a
+     * one-plane board. Liveness on the platform engine is {@code painted} and {@code frameGapMs}, both of
+     * which come from the compositor callback rather than from a player query.
      */
     private static void addDebugFrameFields(JsonObject video, Frame frame) {
         if (!frame.debugBuild) {
