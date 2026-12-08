@@ -131,8 +131,14 @@ public final class NoFrameEvidence {
                 sb.append("; on this player the clock can be carried by the audio track alone, so a moving ")
                   .append("position is not evidence that video samples are being produced");
             } else if (MediaRuntime.PLAYER_STAGEFRIGHT.equals(playerImpl)) {
-                sb.append("; on this player that position is a video sample's timestamp, so samples are ")
-                  .append("coming out of the decoder and the draw pass is not presenting them");
+                // Observation and limit, not a verdict on a component. The field is the timestamp of the
+                // last video sample that came out, so a non-zero reading proves that at least one frame
+                // left the video decoder <em>at some point during this data source</em> — not that samples
+                // are still leaving it now, and not which of the two stages stopped afterwards. Naming the
+                // draw pass as the culprit from here is the same over-reach as naming the codec.
+                sb.append("; on this player that position is the last video sample's timestamp, so a frame ")
+                  .append("left the video decoder during this source while none reached the screen — which ")
+                  .append("stage stopped after that is not visible from here");
             } else {
                 sb.append("; a position above zero says some clock moved, and this ROM would not say which ")
                   .append("one, so it proves neither the decoder nor the draw pass");

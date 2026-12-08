@@ -1753,6 +1753,17 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                                 return null;
                             }
                         }
+                    } else {
+                        // Remember the degraded artifact's header too. The gates above stay original-only —
+                        // they decide <em>which source to fetch</em>, and this file was fetched because they
+                        // already decided — but the probe cache is not a gate: it is what lets the display
+                        // path ask what these bytes are instead of opening the file on the thread whose draw
+                        // pass releases this clip's buffers. Skipping the fallback used to be harmless while
+                        // a degraded clip was a rarity; with every non-native aspect and every descended
+                        // ladder landing there, it had become the common display, quietly re-probing on the
+                        // UI thread once per showing. Safe because the cache is keyed by cache name, and
+                        // `cacheFileName(…, fallback)` gives this artifact its own name.
+                        rememberVideoFacts(asset, cacheFile);
                     }
                     return cacheFile;
                 }
@@ -2222,6 +2233,12 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
      *                     because a frame that produced no pixels has already been judged by this
      *                     device once and a server that cannot answer with a preview is not the user's
      *                     problem to be tagged for.
+     * @param silentDescent the descent that arrived here left its rung because that rung put <b>nothing</b>
+     *                      on the panel rather than because it was refused. Every dead end below folds it
+     *                      into its own tag decision (one {@code mayTag}), because "the preview would not
+     *                      arrive" and "the server has no preview" are statements about the server, and a
+     *                      clip that was painting a lap ago has already been failed by this device, not by
+     *                      its own bytes.
      */
     private void displayFallbackSource(final Activity activity, final String assetKey,
                                        final boolean isVideo, final boolean tagOnDeadEnd,
@@ -2239,6 +2256,18 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                     Log.w(TAG, "displayFallbackSource: no backend for asset " + key);
                     return;
                 }
+                // A descent that nobody refused says nothing about the file, whichever door it reaches.
+                // `tagOnDeadEnd` is the ladder's tag authority, and until now it was the ONLY test at three
+                // of these four doors — so a clip that had been painting and then stalled could still be
+                // written up as `EO1_INCOMPATIBLE` in the operator's library because the server would not
+                // name a preview, or because the preview's bytes would not arrive. Both of those are facts
+                // about a server and a wire, and AGENTS.md already rules a failure with a cause out of the
+                // asset-verdict path for exactly this reason. The fourth door,
+                // `finishWithoutDistinctSource`, keeps its own reading: it is the designed render-silent
+                // dead end and it branches on `silentDescent` itself. Withholding both verdicts here means
+                // the next rotation tries these bytes again, which is the direction this repo takes whenever
+                // the alternative is retiring something healthy on a guess.
+                final boolean mayTag = tagOnDeadEnd && !silentDescent;
                 MediaAsset asset = fallbackAssetFor(key, isVideo, held);
                 MediaSource source;
                 try {
@@ -2246,20 +2275,26 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                 } catch (Exception e) {
                     Log.w(TAG, "displayFallbackSource: " + key, e);
                     postDebugInformation("Thumbnail", "Failed to get thumbnail for asset: " + key, key);
-                    if (tagOnDeadEnd) {
+                    if (mayTag) {
                         tagAssetAsIncompatible(key);
                     }
                     return;
                 }
                 if (hasNoDistinctFallback(key, asset, source, isVideo, noTranscodeVideoKeys)) {
+                    // `mayTag`, not `tagOnDeadEnd`: one authority decides whether a dead end may speak for
+                    // the file, so a future door cannot reintroduce the split this comment block is about.
                     finishWithoutDistinctSource(activity, key, asset, activity.getCacheDir(), isVideo,
-                            tagOnDeadEnd, silentDescent, "not fetching a second copy");
+                            mayTag, silentDescent, "not fetching a second copy");
                     return;
                 }
                 if (source == null || source.opener == null) {
                     Log.i(TAG, "displayFallbackSource: backend '" + backend.getId()
                             + "' has no fallback for " + key);
-                    if (tagOnDeadEnd) {
+                    // Not the render-silent door either: there is no still preview to substitute, so
+                    // recording the verdict would retire the clip for the process while showing it as
+                    // nothing. AGENTS.md documents this rung as a dead end that stays visible in the log
+                    // only, retried next cycle — and that is what a withheld tag leaves behind.
+                    if (mayTag) {
                         tagAssetAsIncompatible(key);
                     }
                     return;
@@ -2275,7 +2310,7 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                     if (thumbnail != null && source.isVideoPlayback() && asset.sizeBytes != null
                             && thumbnail.length() == asset.sizeBytes.longValue()) {
                         finishWithoutDistinctSource(activity, key, asset, cacheDir, isVideo,
-                                tagOnDeadEnd, silentDescent, "the fetched copy is the original");
+                                mayTag, silentDescent, "the fetched copy is the original");
                         return;
                     }
                     final File shown = thumbnail;
@@ -2294,9 +2329,11 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                         }
                     });
                 } catch (Exception e) {
+                    // Includes a caused MediaDownloadFailedException: the preview's bytes did not arrive,
+                    // which is the wire talking, not the clip.
                     Log.w(TAG, "displayFallbackSource: " + key, e);
                     postDebugInformation("Thumbnail", "Failed to get thumbnail for asset: " + key, key);
-                    if (tagOnDeadEnd) {
+                    if (mayTag) {
                         tagAssetAsIncompatible(key);
                     }
                 }

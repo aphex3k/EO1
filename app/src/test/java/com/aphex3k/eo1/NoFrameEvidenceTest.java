@@ -39,10 +39,12 @@ public class NoFrameEvidenceTest {
     /**
      * The stalled-consumer shape. That some clock ran is player-independent; what a running position proves
      * about the <em>decoder</em> is not, and the two players differ exactly where it matters. On Stagefright
-     * the field is a video sample's timestamp, so samples are coming out and the draw pass is the suspect.
-     * On NuPlayer the audio track can carry that clock with the video decoder stuck, so the same number
-     * acquits nothing — and a report that said "the decoder is producing samples" there would send an
-     * operator to the compositor for a codec fault. This is the 2026-11-29 and 2026-12-03 EO1 case.
+     * the field is the last video sample's timestamp, so a frame left the decoder at some point during this
+     * source — which is as far as the field speaks, and it does not say which stage stopped afterwards. On
+     * NuPlayer the audio track can carry that clock with the video decoder stuck, so the same number proves
+     * nothing about video at all. A report that named the compositor as the culprit, or the decoder as
+     * ongoing, would send an operator to the wrong half of the system either way. This is the 2026-11-29 and
+     * 2026-12-03 EO1 case.
      */
     @Test
     public void aPositivePositionMeansTheClockRanAndSaysOnlyWhatThePlayerProves() {
@@ -53,15 +55,18 @@ public class NoFrameEvidenceTest {
                         NoFrameEvidence.shape(player, audio, 792));
             }
         }
-        assertTrue(NoFrameEvidence.explain(MediaRuntime.PLAYER_STAGEFRIGHT,
-                VideoHeaderProbe.Probe.NO_AUDIO, 792)
-                .contains("samples are coming out of the decoder"));
+        String stagefright = NoFrameEvidence.explain(MediaRuntime.PLAYER_STAGEFRIGHT,
+                VideoHeaderProbe.Probe.NO_AUDIO, 792);
+        assertTrue("a video-timestamp player may say a frame left the decoder: " + stagefright,
+                stagefright.contains("a frame left the video decoder during this source"));
+        assertTrue("but not which stage stopped afterwards: " + stagefright,
+                stagefright.contains("which stage stopped after that is not visible from here"));
         String nuPlayerLine = NoFrameEvidence.explain(MediaRuntime.PLAYER_NUPLAYER,
                 VideoHeaderProbe.Probe.HAS_AUDIO, 792);
         assertTrue(nuPlayerLine,
                 nuPlayerLine.contains("not evidence that video samples are being produced"));
-        assertFalse("the audio-anchored player must not acquit the decoder: " + nuPlayerLine,
-                nuPlayerLine.contains("samples are coming out of the decoder"));
+        assertFalse("the audio-anchored player must not speak for the video decoder: " + nuPlayerLine,
+                nuPlayerLine.contains("left the video decoder"));
         assertTrue(NoFrameEvidence.explain(MediaRuntime.PLAYER_UNKNOWN,
                 VideoHeaderProbe.Probe.AUDIO_UNKNOWN, 792)
                 .contains("proves neither the decoder nor the draw pass"));
@@ -148,6 +153,16 @@ public class NoFrameEvidenceTest {
                     assertFalse(line, line.contains("corrupt"));
                     assertFalse(line, line.contains("because the decoder"));
                     assertFalse(line, line.contains("unsupported"));
+                    // The two causal claims this class has already had to take back, banned by wording so
+                    // they cannot be reinstated by the next plausible sentence: a position says a sample
+                    // arrived at some point, never that the decoder is producing them now; and nothing in
+                    // this app can see which stage stopped, so it may not name the compositor either.
+                    assertFalse("ongoing-production claim: " + line,
+                            line.contains("samples are coming out of the decoder"));
+                    assertFalse("component verdict: " + line,
+                            line.contains("the draw pass is not presenting"));
+                    assertFalse("zero is not proof of nothing decoded: " + line,
+                            line.contains("emitted nothing"));
                     assertTrue("every reading names its inputs", line.contains("player="));
                 }
             }
