@@ -280,6 +280,21 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
     private final Set<String> renderSilentVideoKeys =
             Collections.newSetFromMap(new ConcurrentHashMap<String,Boolean>());
     /**
+     * Assets shown as their still preview for this cycle <em>after having painted earlier</em> — a runtime
+     * freeze, which is a fact about this frame's draw pass and not about the file.
+     *
+     * <p>This set exists because {@link #renderSilentVideoKeys} was doing two jobs and the freeze path needs
+     * only one of them. Its membership both refuses the server tag and suppresses all later decoding of that
+     * asset for the process — the second is right for a clip that never produced a pixel at any rung, and
+     * wrong for a clip that played and then stalled: retiring it to a photograph for the rest of the uptime
+     * is exactly the claim AGENTS.md's freeze rule says a freeze cannot support ("it painted before, so this
+     * says nothing about the file"). So the freeze records its refusal here, where the tag gate listens and
+     * {@code isRenderSilent} does not, and the next rotation hands these bytes to a player again — a
+     * re-decoded clip being the smaller error this repo already accepts over a retired healthy one.
+     */
+    private final Set<String> stillSubstitutedKeys =
+            Collections.newSetFromMap(new ConcurrentHashMap<String,Boolean>());
+    /**
      * Backend warnings already shown, keyed by backend id, config fingerprint and the warning
      * text itself. A failing pool makes {@link #rebuildPool} run again on every tick, so
      * without this a degraded backend would toast once per rotation interval. Keying on the
@@ -1562,6 +1577,13 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
         if (cacheFile.exists() && cacheFile.length() > 0) {
             if (MediaIntegrity.isCacheFileUsable(cacheFile, source.expectedChecksum, source.expectedBytes)) {
                 if (fallback) {
+                    // Refresh the header on a cache hit, not only on a landing. The original's entry is
+                    // rewritten on every hit just below, so a fallback remembered once at download time
+                    // would have no point at which replaced bytes under the same name could correct it —
+                    // and `answered()` is not a staleness gate, only a refusal to remember a file that could
+                    // not be read. One moov parse on the acquisition thread, which is where reading a file
+                    // belongs; the alternative is the display path opening it on the draw thread instead.
+                    rememberVideoFacts(asset, cacheFile);
                     return cacheFile;
                 }
                 VideoHeaderProbe.Probe probe = rememberVideoFacts(asset, cacheFile);
@@ -1855,6 +1877,13 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
             if (file.exists() && !file.delete()) {
                 Log.w(TAG, "deleteCachedFile: could not delete " + file.getAbsolutePath());
             }
+            // The header read out of these bytes goes with them. Both unlink routes need this line: the
+            // ladder's rungs go through {@link #removeFromCache}, while the sweep that discards a degraded
+            // source which turned out to be the original under another name comes through here — and now
+            // that fallback artifacts are remembered too, that route was the one that could leave a probe
+            // describing nothing. Removal rather than invalidation, because the name is the key: a file
+            // deleted and later re-fetched lands under the same name with different bytes.
+            probeByCacheName.remove(file.getName());
         } finally {
             downloadMutex.unlock();
         }
@@ -2369,6 +2398,37 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
         return true;
     }
 
+    /**
+     * Whether this asset was shown as a still after a runtime freeze — a refusal of the tag, nothing more.
+     */
+    public boolean isStillSubstituted(String assetKey) {
+        return assetKey != null && stillSubstitutedKeys.contains(assetKey);
+    }
+
+    /**
+     * Refuses the server tag for an asset that <em>had</em> been putting frames on the panel and then
+     * stopped, without retiring the file. The freeze path's record: see {@link #stillSubstitutedKeys} for why
+     * {@link #noteRenderSilent} is the wrong verb here, and {@link #tagAssetAsIncompatible} for the gate that
+     * makes this set load-bearing rather than cosmetic.
+     *
+     * @return true the first time this key is recorded, so the caller states it once
+     */
+    public boolean noteStillSubstituted(String assetKey) {
+        if (assetKey == null) {
+            return false;
+        }
+        if (!stillSubstitutedKeys.add(assetKey)) {
+            return false;
+        }
+        Log.i(TAG, "noteStillSubstituted: " + assetKey + " painted, then stopped compositing; shown as its"
+                + " still for this cycle and retried next one — nothing concluded about the file, and the"
+                + " backend will not be tagged for it this process");
+        // No debug-board row here on purpose: the board row belongs to the refusal, in
+        // tagAssetAsIncompatible, which is the door an operator would otherwise have to trust was closed.
+        // Two rows for one episode would also disagree about which event was being reported.
+        return true;
+    }
+
     /** Displays a render-silent video as its still preview. Idempotent; records nothing. */
     public void showRenderSilentStill(Activity activity, String assetKey) {
         displayFallbackSource(activity, assetKey, false, false, false);
@@ -2396,7 +2456,14 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
         Log.i(TAG, "displayFallbackSource: " + key + " has no degraded source distinct from its"
                 + " original (" + why + ")");
         if (silentDescent && isVideo) {
-            noteRenderSilent(key);
+            // A clip that had been painting and then stopped is already in the refusal set — stated by the
+            // freeze rung, which is the only place that knows it painted. Such a key is not promoted to a
+            // retirement here, because this door cannot tell the two silences apart and the freeze's answer
+            // ("the ladder ran out, nothing was refused, and the file was working a minute ago") is not a
+            // verdict that suppresses every later attempt for the process.
+            if (!isStillSubstituted(key)) {
+                noteRenderSilent(key);
+            }
             showRenderSilentStill(activity, key);
             return;
         }
@@ -2418,6 +2485,17 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
      */
     @Override
     public void tagAssetAsIncompatible(final String assetKey) {
+        if (isStillSubstituted(assetKey)) {
+            // The freeze case: the tag is refused without retiring the clip, because a file that was drawing
+            // a lap ago has not been failed by this device — its compositor has. See the set's javadoc for
+            // why this cannot be folded into the render-silent gate below: the two differ in exactly the one
+            // consequence that matters to the wall, whether the next rotation tries these bytes again.
+            Log.i(TAG, "tagAssetAsIncompatible: " + assetKey + " froze mid-play on this device; refusing the"
+                    + " tag and leaving the asset in the video rotation");
+            postDebugInformation("Incompatible", "skipped " + assetKey
+                    + " — froze after painting; tag refused, asset retried next cycle", assetKey);
+            return;
+        }
         if (isRenderSilent(assetKey)) {
             // Refused on purpose, and checked here rather than at each call site because this is the
             // one verdict that must never reach the server. A render-silent clip is displayed as its

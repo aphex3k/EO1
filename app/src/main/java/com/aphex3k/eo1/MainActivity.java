@@ -3314,21 +3314,31 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             }
             return;
         }
-        if (stage == DisplayStage.FALLBACK && silentDescent && isVideo) {
+        if (stage == DisplayStage.FALLBACK && silentDescent) {
             // The rungs ran out and nobody ever <em>refused</em> these bytes — each accepted them and put
-            // nothing on the panel, which is a statement about this frame's draw pass and not about the
-            // file. So this is the one dead end that must not reach the server: a wrongly-written
-            // EO1_INCOMPATIBLE outlives the frame that made it, and a freeze that arrived mid-lap says
-            // nothing about a clip that was painting a lap ago. Recording render-silence is what makes
-            // that true in both directions — `tagAssetAsIncompatible` refuses a key in that set, and the
-            // next cycle shows the still instead of decoding these bytes again — and the artifact stays on
-            // disk, because a file nothing was proven about has not earned the delete below.
+            // nothing on the panel, which is a statement about this frame's draw pass and not about the file.
+            // So this dead end must not reach the server: a wrongly-written EO1_INCOMPATIBLE outlives the
+            // frame that made it. `isVideo` is tested inside the branch, not folded into its condition, so a
+            // silent descent can never fall through to the tag below — the only thing standing between a new
+            // silent producer and an operator's library would otherwise be an inference made at the two call
+            // sites, ~1600 lines away.
+            //
+            // What is recorded is the refusal, not the retirement. A clip that was drawing a lap ago has not
+            // been failed by this device — its compositor has — so retiring it to a photograph for the rest
+            // of the uptime would be exactly the claim AGENTS.md's freeze rule forbids. `noteStillSubstituted`
+            // is the set that refuses the tag without suppressing the next attempt, and the artifact stays on
+            // disk, because a file nothing was proven about has not earned the delete below either.
             MainActivity target = activityReference.get();
-            Log.w(TAG, "playbackFallback: " + assetId + " painted nothing at either rung; recording it as"
-                    + " render-silent for this process and telling no server");
-            mediaManager.noteRenderSilent(assetId);
-            if (target != null) {
-                mediaManager.showRenderSilentStill(target, assetId);
+            if (isVideo) {
+                Log.w(TAG, "playbackFallback: " + assetId + " painted, then produced nothing at either rung;"
+                        + " showing its still for this cycle, refusing the tag, retrying next cycle");
+                mediaManager.noteStillSubstituted(assetId);
+                if (target != null) {
+                    mediaManager.showRenderSilentStill(target, assetId);
+                }
+            } else {
+                Log.w(TAG, "playbackFallback: " + assetId + " reached the last rung without anything being"
+                        + " refused; retried, and no tag");
             }
             return;
         }
@@ -3523,6 +3533,12 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
 
         writeVideoRow("frame freeze persists after " + frozenForMs
                 + "ms — degrading to its still, and telling no server about it");
+        // Stated <em>before</em> the descent, because this is the only moment that knows the fact: these bytes
+        // were on the panel a lap ago. The refusal set is what every tag door consults, and marking it here
+        // rather than at the rung the descent happens to run out on means a freeze cannot be reinterpreted as
+        // a never-painted clip by whichever door it reached (idempotent, so the FALLBACK branch below
+        // restating it is a no-op).
+        mediaManager.noteStillSubstituted(assetId);
         cancelVideoWatchdog();
         noteDisplayFailure(assetId, "no composited frame within "
                 + frozenForMs / 1000L + "s stage=" + stage

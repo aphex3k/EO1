@@ -57,41 +57,68 @@ public class NoFrameEvidenceTest {
         }
         String stagefright = NoFrameEvidence.explain(MediaRuntime.PLAYER_STAGEFRIGHT,
                 VideoHeaderProbe.Probe.NO_AUDIO, 792);
-        assertTrue("a video-timestamp player may say a frame left the decoder: " + stagefright,
-                stagefright.contains("a frame left the video decoder during this source"));
-        assertTrue("but not which stage stopped afterwards: " + stagefright,
-                stagefright.contains("which stage stopped after that is not visible from here"));
+        assertTrue("a video-timestamp player may say a sample left the source: " + stagefright,
+                stagefright.contains("the last sample read from the source"));
+        assertTrue("and must flag that end-of-stream video hands the field to audio: " + stagefright,
+                stagefright.contains("the same field is the audio clock"));
+        assertTrue("and never name the stage that stopped: " + stagefright,
+                stagefright.contains("it never says which stage stopped"));
         String nuPlayerLine = NoFrameEvidence.explain(MediaRuntime.PLAYER_NUPLAYER,
                 VideoHeaderProbe.Probe.HAS_AUDIO, 792);
         assertTrue(nuPlayerLine,
                 nuPlayerLine.contains("not evidence that video samples are being produced"));
-        assertFalse("the audio-anchored player must not speak for the video decoder: " + nuPlayerLine,
-                nuPlayerLine.contains("left the video decoder"));
+        assertTrue("an extrapolation measures time, not frames: " + nuPlayerLine,
+                nuPlayerLine.contains("extrapolation from the anchor"));
+        assertFalse("the audio-anchored player must not speak for the video source: " + nuPlayerLine,
+                nuPlayerLine.contains("left the source"));
         assertTrue(NoFrameEvidence.explain(MediaRuntime.PLAYER_UNKNOWN,
                 VideoHeaderProbe.Probe.AUDIO_UNKNOWN, 792)
                 .contains("proves neither the decoder nor the draw pass"));
     }
 
     /**
-     * On Stagefright the reported position is the last <em>video</em> sample's timestamp, so 0 means the
-     * video timeline has not moved off its first frame — and the file's audio is beside the point, which is
-     * the trap: reading "no audio anchor" into it would send an operator to the wrong half of the file. It
-     * is not a claim that the codec emitted nothing at all, because a file's first sample normally carries
-     * t=0, and the wording says which of the two it can support.
+     * A zero on the default player is <b>not one reading</b>. {@code AwesomePlayer::getPosition} answers the
+     * video timestamp while video is running and the audio clock once video has reported end of stream — and
+     * a first video read that fails outright is exactly what end of stream looks like, so the case this line
+     * exists for can be reporting either stream. The file's track kinds are therefore what tells them apart,
+     * which is why {@code audioTrack} is load-bearing on this player too and not only on the alternative one.
+     * None of the three readings may claim the codec produced nothing: a file's first sample normally carries
+     * {@code t=0}.
      */
     @Test
-    public void zeroOnStagefrightMeansUnmovedVideoAndNotAMissingAnchor() {
-        for (int audio : AUDIO) {
-            assertEquals("this player ignores the audio clock in that field, whatever the file has",
-                    NoFrameEvidence.SHAPE_VIDEO_CLOCK_AT_ZERO,
-                    NoFrameEvidence.shape(MediaRuntime.PLAYER_STAGEFRIGHT, audio, 0));
-            assertTrue(NoFrameEvidence.explain(MediaRuntime.PLAYER_STAGEFRIGHT, audio, 0)
-                    .contains("would not have shown here"));
-        }
-        assertTrue("a zero is not proof that the codec produced nothing",
-                NoFrameEvidence.explain(MediaRuntime.PLAYER_STAGEFRIGHT,
+    public void zeroOnStagefrightIsThreeReadingsSplitByWhetherTheFileHasAudio() {
+        assertEquals("with no audio track the video timestamp is the only thing it can have been reading",
+                NoFrameEvidence.SHAPE_VIDEO_CLOCK_UNMOVED,
+                NoFrameEvidence.shape(MediaRuntime.PLAYER_STAGEFRIGHT,
+                        VideoHeaderProbe.Probe.NO_AUDIO, 0));
+        assertEquals("with audio, an unmoved video clock and an unstarted audio clock print the same number",
+                NoFrameEvidence.SHAPE_ZERO_EITHER_CLOCK,
+                NoFrameEvidence.shape(MediaRuntime.PLAYER_STAGEFRIGHT,
+                        VideoHeaderProbe.Probe.HAS_AUDIO, 0));
+        assertEquals("and an unread track kind is a third answer, never collapsed into either",
+                NoFrameEvidence.SHAPE_ZERO_UNQUALIFIED,
+                NoFrameEvidence.shape(MediaRuntime.PLAYER_STAGEFRIGHT,
+                        VideoHeaderProbe.Probe.AUDIO_UNKNOWN, 0));
+        assertTrue(NoFrameEvidence.explain(MediaRuntime.PLAYER_STAGEFRIGHT,
+                VideoHeaderProbe.Probe.NO_AUDIO, 0)
+                .contains("a first sample at t=0 reads the same as none at all"));
+        assertTrue(NoFrameEvidence.explain(MediaRuntime.PLAYER_STAGEFRIGHT,
+                VideoHeaderProbe.Probe.HAS_AUDIO, 0)
+                .contains("is evidence about neither decoder"));
+    }
+
+    /**
+     * The finding, stated as a refusal: the audio-present zero and the silent zero must not share a shape.
+     * A table that collapsed them would print one sentence for two different faults, which is the defect this
+     * class was written to end — arriving here through a player-side branch nobody had read.
+     */
+    @Test
+    public void aZeroWithAudioIsNotTheSameClaimAsAZeroWithout() {
+        assertFalse("a video-only zero and an either-clock zero cannot be one sentence",
+                NoFrameEvidence.shape(MediaRuntime.PLAYER_STAGEFRIGHT,
                         VideoHeaderProbe.Probe.HAS_AUDIO, 0)
-                        .contains("a sample at t=0 counts as not moved"));
+                        .equals(NoFrameEvidence.shape(MediaRuntime.PLAYER_STAGEFRIGHT,
+                                VideoHeaderProbe.Probe.NO_AUDIO, 0)));
     }
 
     @Test
@@ -130,7 +157,8 @@ public class NoFrameEvidenceTest {
             }
         }
         String[] all = new String[]{NoFrameEvidence.SHAPE_UNANSWERABLE, NoFrameEvidence.SHAPE_CLOCK_RAN,
-                NoFrameEvidence.SHAPE_VIDEO_CLOCK_AT_ZERO, NoFrameEvidence.SHAPE_UNANCHORED,
+                NoFrameEvidence.SHAPE_VIDEO_CLOCK_UNMOVED, NoFrameEvidence.SHAPE_ZERO_EITHER_CLOCK,
+                NoFrameEvidence.SHAPE_ZERO_UNQUALIFIED, NoFrameEvidence.SHAPE_UNANCHORED,
                 NoFrameEvidence.SHAPE_NO_ANCHOR_SOURCE, NoFrameEvidence.SHAPE_ANCHOR_UNREADABLE,
                 NoFrameEvidence.SHAPE_UNSPECIFIED};
         assertEquals("a shape no input produces is a branch that went missing",
@@ -163,6 +191,13 @@ public class NoFrameEvidenceTest {
                             line.contains("the draw pass is not presenting"));
                     assertFalse("zero is not proof of nothing decoded: " + line,
                             line.contains("emitted nothing"));
+                    // The claim about audio that the end-of-stream branch destroys, and the decoder/source
+                    // distinction the timestamp is stamped at: both were asserted confidently once, in this
+                    // file, on the strength of nobody having read the player's branch.
+                    assertFalse("audio cannot be excluded from that field: " + line,
+                            line.contains("would not have shown here"));
+                    assertFalse("the stamp is at the source read: " + line,
+                            line.contains("left the video decoder"));
                     assertTrue("every reading names its inputs", line.contains("player="));
                 }
             }
