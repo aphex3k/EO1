@@ -12,9 +12,12 @@ package com.aphex3k.eo1;
  * {@code no frame within 12s stage=ORIGINAL pos=0}. On the previous build the same failure shape carried
  * {@code pos=3349} and {@code pos=2817}, and <b>those are different claims</b>: a nonzero position with no
  * composited frame is the stalled-consumer case this file documents at length, while a position pinned at
- * 0 says the media clock never moved — which, on the player a filesystem source gets by default in 4.4,
- * means the <em>video</em> decoder had not emitted a single sample, because that player's reported position
- * is the timestamp of the last video sample and an audio track would not have shown up in it at all.
+ * 0 says the reported clock never moved off its starting value — which, on the player a filesystem source
+ * gets by default in 4.4, is the timestamp of the last <em>video</em> sample, so a zero means the video
+ * timeline has not progressed past a first frame. Note what that is not: the first sample of a file normally
+ * carries t=0, so a zero cannot separate "the codec emitted nothing" from "it emitted one frame and then
+ * nothing", and this class says "not moved off its first frame" rather than picking between them. An audio
+ * track running would not have shown up in that field either way.
  *
  * <p>So the two inputs are not decoration:
  * <ul>
@@ -32,14 +35,23 @@ package com.aphex3k.eo1;
  */
 public final class NoFrameEvidence {
 
-    /** A position above zero: the timeline ran and the compositor did not. */
-    public static final String SHAPE_CLOCK_RAN = "clock advanced, nothing composited";
+    /**
+     * A position above zero: some clock ran and the compositor did not. Which clock, and what that says about
+     * the video decoder, is the player's business — see {@link #explain}.
+     */
+    public static final String SHAPE_CLOCK_RAN = "media clock advanced, nothing composited";
 
     /** The player refused the read entirely (released, or in a state that does not answer). */
     public static final String SHAPE_UNANSWERABLE = "player would not answer the position read";
 
-    /** Zero on the default 4.4 player: no video sample out of the decoder yet. */
-    public static final String SHAPE_NO_VIDEO_SAMPLE = "no decoded video sample yet";
+    /**
+     * Zero on the default 4.4 player, whose position is the timestamp of the last video sample. That is what
+     * makes a zero worth reporting and what bounds it: no sample has arrived <em>with a timestamp past
+     * zero</em>, which covers both "nothing came out of the codec" and "one sample came out carrying t=0 and
+     * nothing followed it" — the ordinary first frame of a file. Both say the video pipeline is not
+     * progressing; they do not say the decoder is incapable, and the sentence must not claim the second.
+     */
+    public static final String SHAPE_VIDEO_CLOCK_AT_ZERO = "no video sample past t=0 from the decoder";
 
     /** Zero on the alternative player, with audio available to anchor a clock. */
     public static final String SHAPE_UNANCHORED = "clock never anchored, though the file has audio to anchor it";
@@ -80,7 +92,7 @@ public final class NoFrameEvidence {
                     ? SHAPE_NO_ANCHOR_SOURCE : SHAPE_ANCHOR_UNREADABLE;
         }
         if (MediaRuntime.PLAYER_STAGEFRIGHT.equals(playerImpl)) {
-            return SHAPE_NO_VIDEO_SAMPLE;
+            return SHAPE_VIDEO_CLOCK_AT_ZERO;
         }
         return SHAPE_UNSPECIFIED;
     }
@@ -100,18 +112,31 @@ public final class NoFrameEvidence {
             sb.append(", pos=").append(positionNowMs).append("ms");
         }
         sb.append(")");
-        if (SHAPE_NO_VIDEO_SAMPLE.equals(shape)) {
-            sb.append("; on this player the position is the last video sample's timestamp, so the audio ")
-              .append("track running would not have shown here either way");
+        if (SHAPE_VIDEO_CLOCK_AT_ZERO.equals(shape)) {
+            sb.append("; on this player the position is the last video sample's timestamp, so a zero means ")
+              .append("the video timeline has not moved off its first frame (a sample at t=0 counts as not ")
+              .append("moved) — and an audio track running would not have shown here either way");
         } else if (SHAPE_UNANCHORED.equals(shape) || SHAPE_NO_ANCHOR_SOURCE.equals(shape)
                 || SHAPE_ANCHOR_UNREADABLE.equals(shape)) {
             sb.append("; on this player the clock is anchored by the first audio write, so a silent ")
               .append("position is not evidence about the video decoder");
         } else if (SHAPE_UNSPECIFIED.equals(shape)) {
-            sb.append("; which media stack this ROM picked could not be read, so a silent position rules ")
-              .append("out nothing");
+            sb.append("; which media stack this ROM picked could not be read, so the position rules out ")
+              .append("nothing on its own");
         } else if (SHAPE_CLOCK_RAN.equals(shape)) {
-            sb.append(" — the decoder is producing samples and the draw pass is not presenting them");
+            // What a moving position proves depends on which clock moved, and only the player knows that.
+            // Claiming the decoder is producing samples on a player whose position is audio-anchored would
+            // be the same over-reach this class exists to stop, in the opposite direction.
+            if (MediaRuntime.PLAYER_NUPLAYER.equals(playerImpl)) {
+                sb.append("; on this player the clock can be carried by the audio track alone, so a moving ")
+                  .append("position is not evidence that video samples are being produced");
+            } else if (MediaRuntime.PLAYER_STAGEFRIGHT.equals(playerImpl)) {
+                sb.append("; on this player that position is a video sample's timestamp, so samples are ")
+                  .append("coming out of the decoder and the draw pass is not presenting them");
+            } else {
+                sb.append("; a position above zero says some clock moved, and this ROM would not say which ")
+                  .append("one, so it proves neither the decoder nor the draw pass");
+            }
         }
         return sb.toString();
     }

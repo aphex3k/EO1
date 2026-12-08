@@ -166,17 +166,37 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
     /** Video durations keyed by asset key ("backendId:rawId"); read from the UI thread. */
     private final ConcurrentHashMap<String, Integer> videoDurationMsByKey = new ConcurrentHashMap<>();
     /**
-     * What the file's own {@code moov} said, keyed by asset key, captured at the one place that was already
-     * reading it — the source gates.
+     * What a file's own {@code moov} said, keyed by <b>that file's name</b>, captured at the one place that
+     * was already reading it — the source gates.
      *
      * <p>{@code MainActivity.routingAllowsTsPlayer} needs the same rotation and coded size to choose an
      * engine, and used to re-open the file on the display path to get them. That is file IO on the thread
      * whose draw pass is what releases this clip's buffers, once per display, on the board with one plane.
      * Re-probing is still what happens when nothing is cached here (a local upload, a clip whose original
      * was never fetched), so the cache may make the choice cheaper but never different.
+     *
+     * <p>The key is the file and not the asset, because a probe is a fact about bytes and one asset has two
+     * sets of them: an original and the server's transcode of it share an asset key and describe different
+     * dimensions, frame rates and rotation. Keyed by key, the {@code _fb.mp4} would have inherited the
+     * original's header — which is the stage-blindness AGENTS.md already forbids for the panel record,
+     * arriving through a cache instead of a field. The cache name already carries the stage, so this needs
+     * no second term.
+     *
+     * <p>An entry is dropped with the file it describes wherever a deletion comes through {@link
+     * #removeFromCache}; capacity eviction inside {@link MediaCacheManager} unlinks a victim without
+     * reaching this map, and that route is what the ceiling is for: past {@link #PROBE_CACHE_ENTRIES} the
+     * map starts over, because the cost of a miss is one header read on a path that was doing that on every
+     * display until
+     * this cache existed, while the cost of an unbounded map is one record per video this process has ever
+     * touched, on a heap AGENTS.md says is the binding limit in this app. An LRU would make the read path
+     * take a lock on the thread that has to draw, which is a worse instrument than the stale entry it
+     * replaces.
      */
-    private final ConcurrentHashMap<String, VideoHeaderProbe.Probe> videoProbeByKey =
+    private final ConcurrentHashMap<String, VideoHeaderProbe.Probe> probeByCacheName =
             new ConcurrentHashMap<String, VideoHeaderProbe.Probe>();
+
+    /** How many file probes to hold before starting over. See {@link #probeByCacheName}. */
+    static final int PROBE_CACHE_ENTRIES = 4096;
     /**
      * Asset keys whose original was byte-verified as undecodable on this device (e.g. HEIF
      * content served under a .jpg name). Remembers the verdict across pool rebuilds for the
@@ -2132,6 +2152,11 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
             } else {
                 removePartFor(file);
                 MediaIntegrity.deleteSidecar(file);
+                // These bytes are going away, so what was read out of them goes too: the probe cache is
+                // keyed by this name, and an entry left behind would describe a file that no longer exists
+                // until the ceiling happened to sweep it. Outside the mutex, because the map is concurrent
+                // and a removal here must never be able to wait on a socket for the sake of a cache miss.
+                probeByCacheName.remove(file.getName());
                 if (file.exists() && !file.delete()) {
                     Log.w(TAG, "removeFromCache: could not delete " + file.getAbsolutePath());
                 }
@@ -2513,23 +2538,36 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
             return null;
         }
         VideoHeaderProbe.Probe probe = VideoHeaderProbe.probe(cacheFile);
-        if (probe != null) {
-            videoProbeByKey.put(asset.key(), probe);
+        // An unanswered probe is returned but not remembered: probe() answers a missing or truncated file
+        // with a sentinel rather than null, and caching that would let a file that vanished mid-write have
+        // its nothing remembered — the one thing that would make this cache able to change an answer, which
+        // the field's javadoc promises it cannot. A later display re-probes and may find the bytes back.
+        if (probe != null && cacheFile != null && probe.answered()) {
+            if (probeByCacheName.size() >= PROBE_CACHE_ENTRIES) {
+                // Not an LRU, deliberately: see the field. A miss re-reads a header; a leak costs heap on the
+                // one partition of memory this app has to share with a decoder.
+                probeByCacheName.clear();
+            }
+            probeByCacheName.put(cacheFile.getName(), probe);
         }
         return probe;
     }
 
     /**
-     * The header probe taken for {@code assetKey} when its original was acquired, or null if nothing probed
-     * it. Read from the UI thread, which is the whole point: the display path asks instead of re-opening the
-     * file. A probe is immutable value data, so handing the same object to two callers changes nothing.
+     * The header probe taken for {@code cacheFile} when it was acquired, or null if nothing probed it. Read
+     * from the UI thread, which is the whole point: the display path asks instead of re-opening the file. A
+     * probe is immutable value data, so handing the same object to two callers changes nothing.
+     *
+     * <p>The argument is a file and not an asset key, and that is the whole of why this method can be trusted
+     * for a clip at any rung: {@code _fb.mp4} and {@code .mp4} are different bytes and are asked about
+     * separately. A caller holding only an asset could not use this, and should re-probe rather than guess.
      */
     @Nullable
-    public VideoHeaderProbe.Probe cachedVideoProbe(String assetKey) {
-        if (assetKey == null) {
+    public VideoHeaderProbe.Probe cachedVideoProbe(@Nullable File cacheFile) {
+        if (cacheFile == null) {
             return null;
         }
-        return videoProbeByKey.get(assetKey);
+        return probeByCacheName.get(cacheFile.getName());
     }
 
     public int getVideoDurationMs(String assetKey) {

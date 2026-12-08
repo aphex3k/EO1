@@ -3187,9 +3187,13 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
 
     /**
      * @param silentDescent true when the rung above was left because it put <b>nothing</b> on the panel
-     *                      rather than because it refused the file. Only the paint watchdog can say so,
-     *                      and the dead end at the bottom of the ladder means two different things
-     *                      depending on it — see {@code MediaManager#displayThumbnailAsset}.
+     *                      rather than because it refused the file. Two callers can say so — the paint
+     *                      watchdog, and the freeze look on a clip that was painting a lap ago — and the
+     *                      dead end at the bottom of the ladder means two different things depending on it:
+     *                      bytes that were refused are a verdict on the file and get tagged, bytes that were
+     *                      accepted and never reached the screen are a fact about this device and are not.
+     *                      See {@code MediaManager#displayThumbnailAsset}, and the silent branch of
+     *                      {@link #playbackFallback} for where that difference is enforced.
      */
     private void assetFallback(String assetId, WeakReference<MainActivity> activityReference,
                                boolean isVideo, File file, DisplayStage stage,
@@ -3307,6 +3311,24 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
                     + "; deferring rotation to next tick");
             if (!isVideo) {
                 mediaManager.removeFromCache(file);
+            }
+            return;
+        }
+        if (stage == DisplayStage.FALLBACK && silentDescent && isVideo) {
+            // The rungs ran out and nobody ever <em>refused</em> these bytes — each accepted them and put
+            // nothing on the panel, which is a statement about this frame's draw pass and not about the
+            // file. So this is the one dead end that must not reach the server: a wrongly-written
+            // EO1_INCOMPATIBLE outlives the frame that made it, and a freeze that arrived mid-lap says
+            // nothing about a clip that was painting a lap ago. Recording render-silence is what makes
+            // that true in both directions — `tagAssetAsIncompatible` refuses a key in that set, and the
+            // next cycle shows the still instead of decoding these bytes again — and the artifact stays on
+            // disk, because a file nothing was proven about has not earned the delete below.
+            MainActivity target = activityReference.get();
+            Log.w(TAG, "playbackFallback: " + assetId + " painted nothing at either rung; recording it as"
+                    + " render-silent for this process and telling no server");
+            mediaManager.noteRenderSilent(assetId);
+            if (target != null) {
+                mediaManager.showRenderSilentStill(target, assetId);
             }
             return;
         }
@@ -4507,11 +4529,18 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     private VideoRoutingDecision routingAllowsTsPlayer(File file) {
         MediaAsset asset = mediaManager != null ? mediaManager.getCurrentAsset() : null;
         // Ask first, open second. The acquisition path parsed this file's moov for the source gates and
-        // kept the result, so the display path does not have to re-read the file on the thread whose draw
-        // pass releases this clip's frames. Nothing cached (a local upload, an original that was never
-        // fetched) falls back to the probe, so the answer can be cheaper but never different.
-        VideoHeaderProbe.Probe probe = mediaManager != null && asset != null
-                ? mediaManager.cachedVideoProbe(asset.key()) : null;
+        // kept the result against this file's name, so the display path does not have to re-read it on the
+        // thread whose draw pass releases this clip's frames. Nothing cached (a local upload, an original
+        // that was never fetched, a clip whose bytes have since left the cache) falls back to the probe, so
+        // the answer can be cheaper but never different.
+        //
+        // Asked of the file rather than of the asset, deliberately: an original and the server's transcode
+        // of it share an asset key and describe different dimensions, rates and rotation, and this method
+        // decides the engine for whichever of those two is on the panel. Keying the cache by asset would
+        // have handed an _fb.mp4 the original's header — a stage-blind answer of exactly the kind
+        // PanelDisplay is built to make unstatable.
+        VideoHeaderProbe.Probe probe = mediaManager != null
+                ? mediaManager.cachedVideoProbe(file) : null;
         if (probe == null) {
             probe = VideoHeaderProbe.probe(file);
         }

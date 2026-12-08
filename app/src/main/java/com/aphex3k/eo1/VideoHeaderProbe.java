@@ -114,6 +114,20 @@ public final class VideoHeaderProbe {
             this.stats = stats != null ? stats : StreamStats.UNKNOWN;
             this.audioTrack = audioTrack;
         }
+
+        /**
+         * Whether this says anything about the file it came from, as opposed to the answer every unreadable
+         * input gets — missing, shorter than a header, or not a QuickTime container at all, all of which come
+         * back as zero sizes rather than null so no caller has to null-check a probe.
+         *
+         * <p>Anything that <em>caches</em> a probe must test this first. A probe is the only place this app
+         * writes down what a file's bytes are, and remembering a transient read failure under the file's name
+         * would turn "I could not look" into a permanent answer — which is exactly the stale-metadata
+         * mistake AGENTS.md already forbids for the gates that read these numbers.
+         */
+        public boolean answered() {
+            return codedWidth > 0 || codedHeight > 0;
+        }
     }
 
     /**

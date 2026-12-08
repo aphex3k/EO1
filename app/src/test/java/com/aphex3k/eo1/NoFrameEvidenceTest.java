@@ -37,36 +37,56 @@ public class NoFrameEvidenceTest {
     }
 
     /**
-     * The stalled-consumer shape, and the reason it is player-independent: a nonzero position is a sample
-     * that came out, whatever the field's provenance. This is the 2026-11-29 EO1 and the 2026-12-03 EO1
-     * case — clock running, picture frozen.
+     * The stalled-consumer shape. That some clock ran is player-independent; what a running position proves
+     * about the <em>decoder</em> is not, and the two players differ exactly where it matters. On Stagefright
+     * the field is a video sample's timestamp, so samples are coming out and the draw pass is the suspect.
+     * On NuPlayer the audio track can carry that clock with the video decoder stuck, so the same number
+     * acquits nothing — and a report that said "the decoder is producing samples" there would send an
+     * operator to the compositor for a codec fault. This is the 2026-11-29 and 2026-12-03 EO1 case.
      */
     @Test
-    public void aPositivePositionMeansTheClockRanWhateverThePlayerSays() {
+    public void aPositivePositionMeansTheClockRanAndSaysOnlyWhatThePlayerProves() {
         for (String player : PLAYERS) {
             for (int audio : AUDIO) {
-                assertEquals(NoFrameEvidence.SHAPE_CLOCK_RAN,
+                assertEquals("a moving position is the same observation on either player",
+                        NoFrameEvidence.SHAPE_CLOCK_RAN,
                         NoFrameEvidence.shape(player, audio, 792));
-                assertTrue(NoFrameEvidence.explain(player, audio, 792)
-                        .contains("the decoder is producing samples"));
             }
         }
+        assertTrue(NoFrameEvidence.explain(MediaRuntime.PLAYER_STAGEFRIGHT,
+                VideoHeaderProbe.Probe.NO_AUDIO, 792)
+                .contains("samples are coming out of the decoder"));
+        String nuPlayerLine = NoFrameEvidence.explain(MediaRuntime.PLAYER_NUPLAYER,
+                VideoHeaderProbe.Probe.HAS_AUDIO, 792);
+        assertTrue(nuPlayerLine,
+                nuPlayerLine.contains("not evidence that video samples are being produced"));
+        assertFalse("the audio-anchored player must not acquit the decoder: " + nuPlayerLine,
+                nuPlayerLine.contains("samples are coming out of the decoder"));
+        assertTrue(NoFrameEvidence.explain(MediaRuntime.PLAYER_UNKNOWN,
+                VideoHeaderProbe.Probe.AUDIO_UNKNOWN, 792)
+                .contains("proves neither the decoder nor the draw pass"));
     }
 
     /**
      * On Stagefright the reported position is the last <em>video</em> sample's timestamp, so 0 means the
-     * video decoder emitted nothing — and the file's audio is beside the point, which is the trap: reading
-     * "no audio anchor" into it would send an operator to the wrong half of the file.
+     * video timeline has not moved off its first frame — and the file's audio is beside the point, which is
+     * the trap: reading "no audio anchor" into it would send an operator to the wrong half of the file. It
+     * is not a claim that the codec emitted nothing at all, because a file's first sample normally carries
+     * t=0, and the wording says which of the two it can support.
      */
     @Test
-    public void zeroOnStagefrightMeansNoVideoSampleAndNotAMissingAnchor() {
+    public void zeroOnStagefrightMeansUnmovedVideoAndNotAMissingAnchor() {
         for (int audio : AUDIO) {
             assertEquals("this player ignores the audio clock in that field, whatever the file has",
-                    NoFrameEvidence.SHAPE_NO_VIDEO_SAMPLE,
+                    NoFrameEvidence.SHAPE_VIDEO_CLOCK_AT_ZERO,
                     NoFrameEvidence.shape(MediaRuntime.PLAYER_STAGEFRIGHT, audio, 0));
             assertTrue(NoFrameEvidence.explain(MediaRuntime.PLAYER_STAGEFRIGHT, audio, 0)
                     .contains("would not have shown here"));
         }
+        assertTrue("a zero is not proof that the codec produced nothing",
+                NoFrameEvidence.explain(MediaRuntime.PLAYER_STAGEFRIGHT,
+                        VideoHeaderProbe.Probe.HAS_AUDIO, 0)
+                        .contains("a sample at t=0 counts as not moved"));
     }
 
     @Test
@@ -105,7 +125,7 @@ public class NoFrameEvidenceTest {
             }
         }
         String[] all = new String[]{NoFrameEvidence.SHAPE_UNANSWERABLE, NoFrameEvidence.SHAPE_CLOCK_RAN,
-                NoFrameEvidence.SHAPE_NO_VIDEO_SAMPLE, NoFrameEvidence.SHAPE_UNANCHORED,
+                NoFrameEvidence.SHAPE_VIDEO_CLOCK_AT_ZERO, NoFrameEvidence.SHAPE_UNANCHORED,
                 NoFrameEvidence.SHAPE_NO_ANCHOR_SOURCE, NoFrameEvidence.SHAPE_ANCHOR_UNREADABLE,
                 NoFrameEvidence.SHAPE_UNSPECIFIED};
         assertEquals("a shape no input produces is a branch that went missing",
