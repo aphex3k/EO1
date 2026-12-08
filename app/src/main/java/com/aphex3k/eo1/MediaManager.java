@@ -1670,7 +1670,6 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
         Object barToken = null;
         if (reportProgress) {
             barToken = new Object();
-            READING_TRANSFER.set(barToken);
             activeDownloads.incrementAndGet();
         }
         try {
@@ -1699,6 +1698,14 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                     throw new MediaDownloadFailedException(e);
                 }
 
+                // The bar's attribution window: from here to the copy's finally, every byte this thread reads
+                // belongs to the transfer the indicator describes. Installed <em>after</em> open() rather than
+                // for the whole acquisition because the client can make other calls on this very thread inside
+                // it — a login POST, a 401 re-login, a server-version probe — and their JSON bodies would
+                // otherwise be attributed to a 400 MB download and drawn as their own near-instant 100%.
+                if (barToken != null) {
+                    READING_TRANSFER.set(barToken);
+                }
                 // Stream to a part, OUTSIDE the lock: see downloadMutex for why the copy may not hold it.
                 // The bytes are not visible under their final name until the swap below, which also means a
                 // process killed mid-download can no longer leave a truncated file at the cache name for the
@@ -1750,6 +1757,10 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                         downloadMutex.unlock();
                     }
                 } finally {
+                    // Out of the attribution window the moment this attempt stops draining bytes: the gates
+                    // and the next attempt's open() run from here on, and anything they fetch over HTTP is not
+                    // this transfer — a stale token would report it as though it were.
+                    READING_TRANSFER.remove();
                     retirePart(partFile);
                     // After a successful swap there is nothing at this path to collect; after any abrupt
                     // exit — a RuntimeException out of the writer, a failed rename onto a busy name — this is
@@ -2862,16 +2873,13 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
         // than per acquisition, so prefetches, size probes, thumbnails and paged listings all arrive here
         // with fractions of their own. See barTransfer for why thread identity is the honest key.
         Object mine = READING_TRANSFER.get();
-        if (mine == null) {
-            return;
+        if (mine != null && barTransfer.get() == null) {
+            barTransfer.compareAndSet(null, mine);
         }
-        Object incumbent = barTransfer.get();
-        if (barOwnerAfter(incumbent, mine) != mine) {
-            return;
-        }
-        if (incumbent == null && !barTransfer.compareAndSet(null, mine)) {
-            // Lost the race for an empty window. The winner's bytes speak for it; drawing a second
-            // denominator into the same fill is the defect this method exists to stop.
+        if (!barReportsTransfer(barTransfer.get(), mine)) {
+            // Either this thread is not draining a counted body at all, or it lost the window to the
+            // transfer that claimed it first — including the race where two counted threads both found the
+            // window empty: the loser reports nothing, so a second denominator never enters the fill.
             return;
         }
         ApiServiceGenerator.ProgressListener progressListener = downloadProgressListener.get();
@@ -2881,24 +2889,23 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
     }
 
     /**
-     * Which transfer owns the bar after an event from {@code mine} arrives while {@code incumbent} holds it.
+     * Whether an event drained by {@code mine} may move the bar while {@code owner} holds it.
      *
-     * <p>Extracted because the rule is the whole product: an uncounted body ({@code null}) neither claims nor
-     * displaces, an empty window is taken by whoever speaks first, and an incumbent is never displaced by a
-     * peer. A bar that only ever reports one denominator cannot go backwards; one that reports whoever
-     * shouted last can, and did.
+     * <p>Extracted because the rule is the whole product and each of its two halves has been reported as a
+     * bug: an uncounted body reports nothing ({@code null} matches nothing, not even an empty window —
+     * otherwise a prefetch's or a login's ramp would speak whenever nothing else had claimed the bar), and a
+     * counted peer never displaces the incumbent. A bar that reports one denominator cannot go backwards;
+     * one that reports whoever shouted last can, and did.
      */
-    static Object barOwnerAfter(@Nullable Object incumbent, @Nullable Object mine) {
-        if (mine == null) {
-            return incumbent;
-        }
-        return incumbent != null ? incumbent : mine;
+    static boolean barReportsTransfer(@Nullable Object owner, @Nullable Object mine) {
+        return mine != null && owner == mine;
     }
 
     /**
-     * Forwards the end of the download window to the Activity, ungated — the byte events above are
-     * gated on {@link #activeDownloads}, and by the time this arrives the count is zero, which is
-     * the very fact being reported. Dropping it here is what left a bar on screen forever.
+     * Forwards the end of the download window to the Activity, ungated — the byte events above are gated on
+     * <em>attribution</em> (only the transfer holding the bar reports), and by the time a close arrives that
+     * transfer's token is no longer the owner, so a gate on either test would drop the one fact this event
+     * carries. Dropping it is what left a bar on screen forever.
      *
      * <p>Nothing calls this yet — the close is raised below, where the count is retired. It exists
      * because {@link MediaManager} is a {@code ProgressListener} to its own backends, so it must

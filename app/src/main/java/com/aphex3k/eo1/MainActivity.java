@@ -5411,10 +5411,15 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         switch (downloadBarAction(signal, permille, inFlight)) {
             case SHOW:
                 int fill = downloadBarFill(permille, downloadBarShownPermille);
-                downloadBarShownPermille = fill;
                 progressIndicator.setMax(DOWNLOAD_BAR_MAX);
-                progressIndicator.setProgressCompat(fill, true);
                 progressIndicator.setVisibility(View.VISIBLE);
+                if (fill != downloadBarShownPermille) {
+                    // One animator per *change*, not per read. A 400 MB body arrives in tens of thousands of
+                    // reads and most of them move the fill by nothing at all — and this runs on the main
+                    // thread, which on a frame with one compositing plane is the thing that paints video.
+                    downloadBarShownPermille = fill;
+                    progressIndicator.setProgressCompat(fill, true);
+                }
                 break;
             case HIDE:
                 hideDownloadBar();
@@ -5464,6 +5469,13 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         if (signal == DownloadBarSignal.TRANSFER_PROGRESS) {
             return permille >= 0 ? DownloadBarAction.SHOW : DownloadBarAction.HIDE;
         }
+        // TRANSFER_FINISHED draws nothing, and that is not the gap it appears to be. The read that carries a
+        // body's last bytes is a <em>data</em> read, and ProgressResponseBody emits it with done == false and
+        // totalBytesRead == contentLength, so full is already reached by the row above (pinned by
+        // DownloadBarGeometryTest). The terminal -1 read carries the same totals: drawing it too would buy no
+        // new value and would add one hazard — with the fill clamped to its maximum, a small transfer's finish
+        // would pin the bar at 100% for the rest of a window in which a larger counted transfer is still
+        // streaming. An earlier revision of this cell mapped it to SHOW; that was the sticky-full.
         return DownloadBarAction.UNCHANGED;
     }
 

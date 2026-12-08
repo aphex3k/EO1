@@ -66,6 +66,9 @@ public class DownloadBarVisibilityTest {
     /** A's end-of-body must not blank B, which is counted and streaming. */
     @Test
     public void aFinishedTransferCannotBlankOneStillRunning() {
+        // UNCHANGED, deliberately: the finish carries no new information (the last data read already said
+        // contentLength/contentLength), and with the fill clamped to a maximum, letting a small transfer's end
+        // draw 100% would pin the bar at full for the rest of a window a larger one is still filling.
         assertEquals(DownloadBarAction.UNCHANGED, MainActivity.downloadBarAction(
                 DownloadBarSignal.TRANSFER_FINISHED, 1000, true));
     }
@@ -178,6 +181,29 @@ public class DownloadBarVisibilityTest {
                 1000, MainActivity.downloadBarFill(1000, 999));
         assertEquals("and if a caller ever hands it no denominator, it hands back no value rather than "
                 + "inventing the previous one", -1, MainActivity.downloadBarFill(-1, 620));
+    }
+
+    /**
+     * "It never fills to 100%" was the other half of the report, and the cause was never the terminal row: the
+     * read that carries a body's last bytes is an ordinary data read, so full is drawn by the same cell as
+     * every other fraction. What kept the bar low was the mixing of transfers (attribution's job) and a retry
+     * re-zeroing one transfer's own counter (the clamp's job). This pins the arithmetic so a future edit
+     * cannot rediscover the "fix" of drawing {@code done} — and checks the clamp stops at full rather than
+     * above it.
+     */
+    @Test
+    public void fullIsReachedByDataAndTheClampStopsThere() {
+        long length = 400L * 1024 * 1024;
+        assertEquals("the last data read is the one that says 100%",
+                1000, MainActivity.downloadBarPermille(length, length));
+        assertEquals(DownloadBarAction.SHOW, MainActivity.downloadBarAction(
+                DownloadBarSignal.TRANSFER_PROGRESS, 1000, true));
+        assertEquals("the terminal -1 read repeats those totals and changes nothing",
+                DownloadBarAction.UNCHANGED, MainActivity.downloadBarAction(
+                        DownloadBarSignal.TRANSFER_FINISHED, 1000, true));
+        assertEquals(1000, MainActivity.downloadBarFill(1000, 994));
+        assertEquals("and a fill cannot exceed the window it belongs to",
+                1000, MainActivity.downloadBarFill(1000, 1000));
     }
 
     /**

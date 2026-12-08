@@ -3,8 +3,8 @@ package com.aphex3k.eo1;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -133,17 +133,18 @@ public class MediaManagerDownloadCycleTest {
     public void onlyOneTransferAtATimeDescribesTheBar() {
         Object counted = new Object();
         Object peer = new Object();
-        Object uncounted = null;
 
-        assertNull("an empty window is unowned", MediaManager.barOwnerAfter(null, uncounted));
-        assertSame("whichever counted transfer speaks first holds it",
-                counted, MediaManager.barOwnerAfter(null, counted));
-        assertSame("a body from an uncounted transfer never claims and never displaces",
-                counted, MediaManager.barOwnerAfter(counted, uncounted));
-        assertSame("nor does a peer counted transfer — two denominators in one fill is the regression",
-                counted, MediaManager.barOwnerAfter(counted, peer));
-        assertSame("the incumbent keeps describing the bar to its own end",
-                counted, MediaManager.barOwnerAfter(counted, counted));
+        assertFalse("an uncounted body reports nothing, not even into an empty window — that cell is the "
+                + "prefetch ramp the operator was watching",
+                MediaManager.barReportsTransfer(null, null));
+        assertFalse("nor does it displace the incumbent",
+                MediaManager.barReportsTransfer(counted, null));
+        assertTrue("whichever counted transfer speaks first holds the window",
+                MediaManager.barReportsTransfer(counted, counted));
+        assertFalse("a peer counted transfer cannot take it — two denominators in one fill is the regression",
+                MediaManager.barReportsTransfer(counted, peer));
+        assertFalse("a counted transfer does not report an empty window it has not yet claimed",
+                MediaManager.barReportsTransfer(null, peer));
     }
 
     /**
@@ -154,9 +155,11 @@ public class MediaManagerDownloadCycleTest {
     @Test
     public void aTransferThatOutlivesTheOwnerTakesTheBarOnItsNextEvent() {
         Object stillRunning = new Object();
-        Object noOwnerAfterTheIncumbentsFinally = null;   // compareAndSet(token, null), owner-only
 
-        assertSame(stillRunning,
-                MediaManager.barOwnerAfter(noOwnerAfterTheIncumbentsFinally, stillRunning));
+        // The incumbent's finally releases the claim (compareAndSet(token, null), owner-only), which empties
+        // the window; the survivor's next event claims it in the gate before asking, so no registry of live
+        // transfers has to stay current for the handoff to happen — and nothing reports a window nobody owns.
+        assertFalse(MediaManager.barReportsTransfer(null, stillRunning));
+        assertTrue(MediaManager.barReportsTransfer(stillRunning, stillRunning));
     }
 }
