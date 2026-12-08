@@ -323,6 +323,79 @@ public class FlickrMediaBackendTest {
         assertTrue(warning, warning.contains("1024"));
     }
 
+    /**
+     * A Flickr download reports progress, because a counted transfer that emits nothing leaves the
+     * indicator's window open with nothing able to fill it — the one asymmetry the Immich path never had,
+     * since {@code ImmichMediaBackend} is handed the listener and {@code FlickrClient} was built without
+     * one. This drives the real client over the real stack: the numbers must be the body's own, growing,
+     * and the last event must say the body ended.
+     */
+    @Test
+    public void streamedBytesReachTheProgressListener() throws Exception {
+        Recording listener = new Recording();
+        FlickrClient client = new FlickrClient("0123456789abcdef0123456789abcdef",
+                rest.url("/").toString(), listener);
+        byte[] payload = new byte[70_000];
+        cdn.enqueue(new MockResponse().setBody(new okio.Buffer().write(payload)));
+
+        InputStream in = client.openBytes(cdn.url("/6123456789abcdef_b.jpg").toString());
+        java.io.ByteArrayOutputStream sink = new java.io.ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            sink.write(buffer, 0, read);
+        }
+        in.close();
+
+        assertEquals("every byte of the body arrived", payload.length, sink.size());
+        assertTrue("and bytes were reported as they moved", listener.events > 0);
+        assertEquals("the final total is the body's length",
+                payload.length, listener.lastBytes);
+        assertEquals("the content length was carried",
+                payload.length, listener.lastLength);
+        assertTrue("and the last event is the one that proves the body ended", listener.lastDone);
+    }
+
+    /**
+     * The same client's REST listings also reach the listener, and that is not a leak to close here: the
+     * interceptor is bound per client, and deciding <em>which</em> body may move the bar is
+     * {@code MediaManager}'s attribution test, not this class's. Pinning it so nobody "fixes" the JSON
+     * traffic by dropping the listener from the client entirely.
+     */
+    @Test
+    public void aListingOnTheSameClientAlsoReportsAndIsFilteredSomewhereElse() throws Exception {
+        Recording listener = new Recording();
+        FlickrClient client = new FlickrClient("0123456789abcdef0123456789abcdef",
+                rest.url("/").toString(), listener);
+        rest.enqueue(json(200, "{\"user\":{\"nsid\":\"12345678@N00\"},\"stat\":\"ok\"}"));
+
+        rest.enqueue(json(200, "{\"user\":{\"nsid\":\"12345678@N00\"},\"stat\":\"ok\"}"));
+        client.resolve("someuser");
+
+        assertTrue("a JSON body reports its own read counts", listener.events > 0);
+    }
+
+    /** Every event the client forwards, reduced to what the tests ask about. */
+    private static class Recording implements com.aphex3k.eo1.ApiServiceGenerator.ProgressListener {
+        int events;
+        long lastBytes = -1L;
+        long lastLength = -1L;
+        boolean lastDone;
+
+        @Override
+        public void clientProgressUpdates(long bytesRead, long contentLength, boolean done,
+                                          okhttp3.HttpUrl url) {
+            events++;
+            lastBytes = bytesRead;
+            lastLength = contentLength;
+            lastDone = done;
+        }
+
+        @Override
+        public void downloadCycleClosed() {
+        }
+    }
+
     private static void drain(MediaSource source) throws Exception {
         InputStream in = source.opener.open();
         try {

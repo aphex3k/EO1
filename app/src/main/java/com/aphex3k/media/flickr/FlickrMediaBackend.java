@@ -6,6 +6,7 @@ import androidx.annotation.Nullable;
 
 import android.util.Log;
 
+import com.aphex3k.eo1.ApiServiceGenerator;
 import com.aphex3k.eo1.ConfigurationBackendEntry;
 import com.aphex3k.eo1.MediaDownloadFailedException;
 import com.aphex3k.eo1.MediaManagerInterface;
@@ -87,7 +88,7 @@ public class FlickrMediaBackend implements MediaBackend {
     private boolean lastBuildTruncated;
 
     public FlickrMediaBackend(ConfigurationBackendEntry entry) {
-        this(entry, FlickrClient.REST_ORIGIN, FlickrUrls.DEFAULT_CDN_BASE, null, null);
+        this(entry, FlickrClient.REST_ORIGIN, FlickrUrls.DEFAULT_CDN_BASE, null, null, null);
     }
 
     /**
@@ -98,8 +99,10 @@ public class FlickrMediaBackend implements MediaBackend {
      * @param manager   how cached bytes get deleted; only the manager knows the current cache dir.
      */
     public FlickrMediaBackend(ConfigurationBackendEntry entry, @Nullable File stateRoot,
-                              @Nullable MediaManagerInterface manager) {
-        this(entry, FlickrClient.REST_ORIGIN, FlickrUrls.DEFAULT_CDN_BASE, stateRoot, manager);
+                              @Nullable MediaManagerInterface manager,
+                              @Nullable ApiServiceGenerator.ProgressListener progressListener) {
+        this(entry, FlickrClient.REST_ORIGIN, FlickrUrls.DEFAULT_CDN_BASE, stateRoot, manager,
+                progressListener);
     }
 
     /**
@@ -109,15 +112,26 @@ public class FlickrMediaBackend implements MediaBackend {
      *        pattern, so neither could hold a mock address.
      */
     public FlickrMediaBackend(ConfigurationBackendEntry entry, String restOrigin, String cdnOrigin) {
-        this(entry, restOrigin, cdnOrigin, null, null);
+        this(entry, restOrigin, cdnOrigin, null, null, null);
     }
 
     FlickrMediaBackend(ConfigurationBackendEntry entry, String restOrigin, String cdnOrigin,
                        @Nullable File stateRoot, @Nullable MediaManagerInterface manager) {
+        this(entry, restOrigin, cdnOrigin, stateRoot, manager, null);
+    }
+
+    /**
+     * The production shape. {@code progressListener} is what lets a Flickr original move the download
+     * indicator: without it the acquisition still raises {@code activeDownloads}, so the bar's window opens
+     * and nothing inside it can ever draw — the case AGENTS.md used to record as an absence.
+     */
+    FlickrMediaBackend(ConfigurationBackendEntry entry, String restOrigin, String cdnOrigin,
+                       @Nullable File stateRoot, @Nullable MediaManagerInterface manager,
+                       @Nullable ApiServiceGenerator.ProgressListener progressListener) {
         this.entry = entry;
         this.cdnBase = cdnOrigin;
         this.manager = manager;
-        this.client = new FlickrClient(entry.apiKey, restOrigin);
+        this.client = new FlickrClient(entry.apiKey, restOrigin, progressListener);
         this.stateRoot = stateRoot;
         // Null stays null: a relative path would write the ledger wherever the process happens to be,
         // and isDurable() would then claim persistence the device never got.

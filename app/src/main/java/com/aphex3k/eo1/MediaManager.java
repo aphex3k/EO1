@@ -802,8 +802,12 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
             } else if (entry.isWeb()) {
                 backend = new WebsiteBackend(entry);
             } else if (entry.isFlickr()) {
+                // `this` twice on purpose: the backend needs the manager for deletion and tagging, and the
+                // progress listener for the download bar. MediaManager is both, but they are different
+                // promises — a Flickr original that raises the count and reports nothing would leave the
+                // indicator's window open with nothing able to fill it.
                 backend = new FlickrMediaBackend(entry,
-                        filesDir == null ? null : new File(filesDir, "backends"), this);
+                        filesDir == null ? null : new File(filesDir, "backends"), this, this);
             }
             if (backend == null) {
                 Log.w(TAG, "rebuildPool: unknown backend type '" + entry.type + "' for '"
