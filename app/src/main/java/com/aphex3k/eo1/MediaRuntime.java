@@ -40,6 +40,14 @@ public final class MediaRuntime {
      * <p>Called once at startup, beside the silicon classification, and never on a display path: it is a
      * property read, and a hidden-class reflection call on the thread that has to draw is the pattern this
      * app just spent a change removing from the video path.
+     *
+     * <p><b>What it cannot see.</b> This reports the choice a property encodes, not the binary that answers:
+     * a vendor ROM that patches {@code AwesomePlayer}'s time reporting, or routes some sources through its
+     * own player, is indistinguishable from stock here. That is not hypothetical on this fleet — an EO2
+     * measured 2026-12-07 carries Amlogic player properties ({@code media.amsuperplayer.m4aplayer}) beside
+     * the stock one, and nothing in this app can ask which code a given file reached. So treat an answer of
+     * {@code Stagefright} as "the ROM did not opt into the other stack", which is what the AOSP chooser does
+     * with it, and let {@code dumpsys media.player} on a board with adb settle the rest.
      */
     public static String playerImplementation() {
         return classifyNuplayerProperty(nuplayerProperty());
