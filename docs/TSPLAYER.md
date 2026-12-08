@@ -91,18 +91,22 @@ re-arm it with the parked time deducted from the budget (`resumeVideoPaintPollIf
 `TextureView` that is `INVISIBLE` composites nothing, so an un-parked clock would sentence a healthy
 clip for the life of the process on the strength of the app's own visibility bookkeeping.
 
-**Position watchdog — `MainActivity.VIDEO_WATCHDOG_POLL_MS` (2000 ms) with
-`VIDEO_STALL_THRESHOLD_MS` (8000 ms) without headway.** Watches the timeline rather than the pixels.
-Each poll reads `getCurrentPosition()`; any movement resets the stall clock, so 8 s of a position frozen
-at one value buys one recovery `seekTo` (to 0 when the read sits within a second of the reported end,
-otherwise to where it stalled) and a fresh threshold. A second 8 s of nothing hands the same file to
-MediaPlayer if TsPlayer was serving it, and otherwise descends one rung. It also owns the loop seam: a
-lap's end is detected here against both the duration the player reports and the file's own length, under
-three reasons — `parked`, `creeping`, and `rewound` (at or past the player's duration but below the
-previous reading) — because nothing raises
-`onCompletion`. It cannot see a decoder that advances and paints nothing — that is the whole reason the
-paint deadline exists. Unlike the paint poll it **cancels** rather than parks when the screen is off or
-the video view is not visible, and is re-armed by the next display attempt.
+**Freeze look — `MainActivity.VIDEO_WATCHDOG_POLL_MS` (2000 ms) with `VIDEO_STALL_THRESHOLD_MS`
+(8000 ms).** *This paragraph was a description of a different mechanism until 2026-12-07, and the
+mechanism it described no longer exists in this tree: read it as the record of what was removed.* The old
+look polled `getCurrentPosition()` every 2 s and owned the loop seam (`parked` / `creeping` / `rewound`)
+against both the player's reported duration and the file's length. On a board that composites through a
+`TextureView` on the main looper, that poll was the stall: the draw pass releases the renderer's buffers,
+and the poll was the main thread parked inside the player asking the player how it is doing (AGENTS.md,
+"Nothing polls the player while a clip plays"). What runs now reads **one volatile and nothing else** —
+`getLastFrameAgeMs()`, the age of the last buffer that reached the draw pass, measured on the uptime clock
+because the threshold it is compared against decides an outcome and these frames run no time sync. 8 s of
+nothing arriving buys one recovery `seekTo(0)` + `play()`; the next look uncovers the photo, records the
+episode as a refusal of the server tag (`noteStillSubstituted`, so the clip is retried rather than retired)
+and shows its still. Looping is the platform's (`setLooping(true)`), not this code's, which is why the seam
+and its thresholds went with the position reads. Like the paint poll it cancels rather than parks when the
+screen is off or the video view is not visible — and on TsPlayer it is never armed at all, because that
+engine reports no per-frame signal and every clip would read as frozen.
 
 ## Scaling & orientation (routing)
 
