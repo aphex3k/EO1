@@ -3,6 +3,8 @@ package com.aphex3k.eo1;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -114,5 +116,47 @@ public class MediaManagerDownloadCycleTest {
 
         assertEquals(2, listener.closes);
         assertEquals(0, counter.get());
+    }
+
+    /**
+     * Who the bar may report, which is the other half of the window above.
+     *
+     * <p>The operator's report was a bar that "animates backwards and forwards inside the first third and
+     * never fills" — and that is not a broken percentage, it is several correct ones: the progress
+     * interceptor is bound per OkHttpClient, so a prefetch body, a {@code Range} size probe, a thumbnail and
+     * a paged listing all reach it with fractions of their own denominators while the real download is
+     * running. Drawing whichever spoke last cannot be monotonic. This rule is what makes the bar a picture
+     * of <em>one</em> transfer, and it is extracted because the ordering decisions are the product while the
+     * caller is a socket read on whichever thread happens to be draining.
+     */
+    @Test
+    public void onlyOneTransferAtATimeDescribesTheBar() {
+        Object counted = new Object();
+        Object peer = new Object();
+        Object uncounted = null;
+
+        assertNull("an empty window is unowned", MediaManager.barOwnerAfter(null, uncounted));
+        assertSame("whichever counted transfer speaks first holds it",
+                counted, MediaManager.barOwnerAfter(null, counted));
+        assertSame("a body from an uncounted transfer never claims and never displaces",
+                counted, MediaManager.barOwnerAfter(counted, uncounted));
+        assertSame("nor does a peer counted transfer — two denominators in one fill is the regression",
+                counted, MediaManager.barOwnerAfter(counted, peer));
+        assertSame("the incumbent keeps describing the bar to its own end",
+                counted, MediaManager.barOwnerAfter(counted, counted));
+    }
+
+    /**
+     * The handoff after the owner finishes: the window is empty again, so the next counted transfer to
+     * speak takes the bar — which is why no registry of live transfers is needed, and why a bar cannot stay
+     * owned by a download that has already returned.
+     */
+    @Test
+    public void aTransferThatOutlivesTheOwnerTakesTheBarOnItsNextEvent() {
+        Object stillRunning = new Object();
+        Object noOwnerAfterTheIncumbentsFinally = null;   // compareAndSet(token, null), owner-only
+
+        assertSame(stillRunning,
+                MediaManager.barOwnerAfter(noOwnerAfterTheIncumbentsFinally, stillRunning));
     }
 }

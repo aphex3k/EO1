@@ -349,6 +349,29 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
 
     /** Remote downloads currently in flight; gates progress forwarding to the UI. */
     private final AtomicInteger activeDownloads = new AtomicInteger(0);
+    /**
+     * Which body's bytes the bar may describe, or {@code null} while nothing owns it.
+     *
+     * <p>One OkHttpClient is shared by everything this class fetches, and its progress interceptor is bound
+     * per client rather than per acquisition — so <em>every</em> response body read on any thread lands in
+     * {@link #clientProgressUpdates} carrying its own {@code bytesRead}/{@code contentLength}: a background
+     * prefetch, the {@code Range: bytes=0-0} probe that sizes a transcode, a thumbnail, a paged asset
+     * listing, a tag call. Drawing the last fraction that spoke is a bar that animates backwards and
+     * forwards inside its first third and never completes — several denominators, alternating. That was
+     * rare enough to pass unnoticed while {@code downloadMutex} serialised the byte copy app-wide; taking
+     * the socket out of that lock on 2026-12-04 (the UI thread had been waiting on it) made two bodies
+     * streaming at once the ordinary case, and this is the half of that change which had to come with it.
+     *
+     * <p>{@link #READING_TRANSFER} says which body the <em>calling</em> thread is draining. Every HTTP call
+     * in this app is synchronous — {@code execute()} and a caller-thread read of {@code byteStream()}, no
+     * {@code enqueue()} anywhere — so the thread that asked for a response is the thread that consumes it,
+     * which makes thread identity a sound attribution and a URL an unsound one (two attempts on one asset
+     * fetch the same address). An uncounted transfer never claims and never moves the fill; the first
+     * counted one to arrive holds it, and a counted transfer whose predecessor has finished takes over on
+     * its next event rather than through a live-set nobody would keep current.
+     */
+    private final AtomicReference<Object> barTransfer = new AtomicReference<>();
+    private final ThreadLocal<Object> READING_TRANSFER = new ThreadLocal<>();
 
     private final Random random;
     @Nullable private final List<MediaBackend> fixedBackends;
@@ -1638,7 +1661,16 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
         // Raised outside the try on purpose: the finally retires the count unconditionally, so a
         // throw between the two would leave it permanently one short of the truth — and no later
         // download would ever be seen at the zero that clears the progress bar.
+        //
+        // The bar token is installed in the same statement for the same reason: a body read between the
+        // increment and the claim would be a counted transfer whose bytes attributed to nobody, which is
+        // the drop-the-bar failure mode in the other direction. A prefetch (reportProgress == false)
+        // claims nothing and leaves READING_TRANSFER unset on its thread, which is what keeps its bytes
+        // off the indicator even while a counted download is up.
+        Object barToken = null;
         if (reportProgress) {
+            barToken = new Object();
+            READING_TRANSFER.set(barToken);
             activeDownloads.incrementAndGet();
         }
         try {
@@ -1801,6 +1833,13 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
             }
         } finally {
             if (reportProgress) {
+                // Thread-local first: this thread is going back to the pool, and a stale token would
+                // attribute some later transfer's socket reads to a download that already ended.
+                READING_TRANSFER.remove();
+                // Only the incumbent can release the bar — a second counted transfer that never claimed it
+                // must not blank the fill of the one that did. Whoever is left running takes the bar on its
+                // next event, so handing off needs no registry of live transfers to stay current.
+                barTransfer.compareAndSet(barToken, null);
                 releaseActiveDownload(activeDownloads, downloadProgressListener.get());
             }
         }
@@ -2819,18 +2858,41 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
     @Override
     public void clientProgressUpdates(long bytesRead, long contentLength, boolean done,
                                       @Nullable HttpUrl url) {
-        // An early-out, not the guarantee. Local playback and catalog fetches must not move the bar,
-        // and skipping them here keeps a per-read callback from posting to the UI thread all day. It
-        // cannot be the rule: the listener is bound per HTTP client rather than per acquisition, so a
-        // prefetch — which never raises the count — reaches this method too, and passes whenever some
-        // other download happens to be up. The authoritative test is in MainActivity.
-        if (activeDownloads.get() <= 0) {
+        // Whose body this is, decided before anything else: the interceptor is bound per HTTP client rather
+        // than per acquisition, so prefetches, size probes, thumbnails and paged listings all arrive here
+        // with fractions of their own. See barTransfer for why thread identity is the honest key.
+        Object mine = READING_TRANSFER.get();
+        if (mine == null) {
+            return;
+        }
+        Object incumbent = barTransfer.get();
+        if (barOwnerAfter(incumbent, mine) != mine) {
+            return;
+        }
+        if (incumbent == null && !barTransfer.compareAndSet(null, mine)) {
+            // Lost the race for an empty window. The winner's bytes speak for it; drawing a second
+            // denominator into the same fill is the defect this method exists to stop.
             return;
         }
         ApiServiceGenerator.ProgressListener progressListener = downloadProgressListener.get();
         if (progressListener != null) {
             progressListener.clientProgressUpdates(bytesRead, contentLength, done, url);
         }
+    }
+
+    /**
+     * Which transfer owns the bar after an event from {@code mine} arrives while {@code incumbent} holds it.
+     *
+     * <p>Extracted because the rule is the whole product: an uncounted body ({@code null}) neither claims nor
+     * displaces, an empty window is taken by whoever speaks first, and an incumbent is never displaced by a
+     * peer. A bar that only ever reports one denominator cannot go backwards; one that reports whoever
+     * shouted last can, and did.
+     */
+    static Object barOwnerAfter(@Nullable Object incumbent, @Nullable Object mine) {
+        if (mine == null) {
+            return incumbent;
+        }
+        return incumbent != null ? incumbent : mine;
     }
 
     /**

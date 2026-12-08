@@ -591,6 +591,17 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     /** Last byte-level progress event; lets a dead download stop counting as "in flight". */
     private volatile long downloadProgressAtMs = 0L;
     /**
+     * The fill currently on screen, so a window can be drawn monotonically. UI thread only, and the only
+     * writer besides {@link #hideDownloadBar()}, which is what resets it — reading it off the view would
+     * return the value a {@code ValueAnimator} is mid-way through, not the one the last event asked for.
+     *
+     * <p>It exists because a transfer's own events are not monotonic either: a retry inside one counted
+     * acquisition ({@code MAX_DOWNLOAD_ATTEMPTS}) opens a <em>new</em> response body, and each body counts
+     * its bytes from zero. Without a carried high-water, the attempt-2 restart redraws a 400 MB download at
+     * 2% and the operator watches the bar run backwards.
+     */
+    private int downloadBarShownPermille = -1;
+    /**
      * OkHttp's read timeout is 25s, so past this much silence the response body is gone (finished,
      * failed, or abandoned) even though no {@code done} event ever arrived. Without this the marker
      * of one failed download would look like a permanent stall.
@@ -5354,8 +5365,10 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             }
         }
 
-        // MediaManager only forwards progress events while a remote download is in
-        // flight (catalog fetches and local playback never reach this callback).
+        // Every byte read from a shared OkHttpClient arrives here — catalog pages, size probes, thumbnails
+        // and prefetch bodies included — so MediaManager has already decided that this event belongs to the
+        // one counted transfer the bar is describing. What is left to decide here is only what to do with it,
+        // against a count that can change between the read and this post (see applyDownloadBar).
         this.runOnUiThread(() -> applyDownloadBar(bytesRead, contentLength, done));
     }
 
@@ -5397,8 +5410,10 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         }
         switch (downloadBarAction(signal, permille, inFlight)) {
             case SHOW:
+                int fill = downloadBarFill(permille, downloadBarShownPermille);
+                downloadBarShownPermille = fill;
                 progressIndicator.setMax(DOWNLOAD_BAR_MAX);
-                progressIndicator.setProgressCompat(permille, true);
+                progressIndicator.setProgressCompat(fill, true);
                 progressIndicator.setVisibility(View.VISIBLE);
                 break;
             case HIDE:
@@ -5476,6 +5491,23 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     private void hideDownloadBar() {
         progressIndicator.setProgressCompat(0, false);
         progressIndicator.setVisibility(View.INVISIBLE);
+        downloadBarShownPermille = -1;
+    }
+
+    /**
+     * What to draw for a progress event, given what is already on screen: never less, and no value at all
+     * for a transfer that declared no length.
+     *
+     * <p>One window, one high-water. The fill may stall at a value the current transfer has already passed
+     * (that is what a handoff between two counted transfers looks like, and it reads as patience rather
+     * than as a bug), but it cannot step down — a bar that goes backwards is indistinguishable from one
+     * tracking the wrong file, which is precisely what an operator reports as a broken indicator.
+     */
+    static int downloadBarFill(int permille, int shownPermille) {
+        if (permille < 0) {
+            return permille;
+        }
+        return Math.max(permille, shownPermille);
     }
 
     /**
