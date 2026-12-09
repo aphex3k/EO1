@@ -166,6 +166,38 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
     /** Video durations keyed by asset key ("backendId:rawId"); read from the UI thread. */
     private final ConcurrentHashMap<String, Integer> videoDurationMsByKey = new ConcurrentHashMap<>();
     /**
+     * What a file's own {@code moov} said, keyed by <b>that file's name</b>, captured at the one place that
+     * was already reading it — the source gates.
+     *
+     * <p>{@code MainActivity.routingAllowsTsPlayer} needs the same rotation and coded size to choose an
+     * engine, and used to re-open the file on the display path to get them. That is file IO on the thread
+     * whose draw pass is what releases this clip's buffers, once per display, on the board with one plane.
+     * Re-probing is still what happens when nothing is cached here (a local upload, a clip whose original
+     * was never fetched), so the cache may make the choice cheaper but never different.
+     *
+     * <p>The key is the file and not the asset, because a probe is a fact about bytes and one asset has two
+     * sets of them: an original and the server's transcode of it share an asset key and describe different
+     * dimensions, frame rates and rotation. Keyed by key, the {@code _fb.mp4} would have inherited the
+     * original's header — which is the stage-blindness AGENTS.md already forbids for the panel record,
+     * arriving through a cache instead of a field. The cache name already carries the stage, so this needs
+     * no second term.
+     *
+     * <p>An entry is dropped with the file it describes wherever a deletion comes through {@link
+     * #removeFromCache}; capacity eviction inside {@link MediaCacheManager} unlinks a victim without
+     * reaching this map, and that route is what the ceiling is for: past {@link #PROBE_CACHE_ENTRIES} the
+     * map starts over, because the cost of a miss is one header read on a path that was doing that on every
+     * display until
+     * this cache existed, while the cost of an unbounded map is one record per video this process has ever
+     * touched, on a heap AGENTS.md says is the binding limit in this app. An LRU would make the read path
+     * take a lock on the thread that has to draw, which is a worse instrument than the stale entry it
+     * replaces.
+     */
+    private final ConcurrentHashMap<String, VideoHeaderProbe.Probe> probeByCacheName =
+            new ConcurrentHashMap<String, VideoHeaderProbe.Probe>();
+
+    /** How many file probes to hold before starting over. See {@link #probeByCacheName}. */
+    static final int PROBE_CACHE_ENTRIES = 4096;
+    /**
      * Asset keys whose original was byte-verified as undecodable on this device (e.g. HEIF
      * content served under a .jpg name). Remembers the verdict across pool rebuilds for the
      * life of this process, so the original is downloaded once and every later rotation of
@@ -248,6 +280,21 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
     private final Set<String> renderSilentVideoKeys =
             Collections.newSetFromMap(new ConcurrentHashMap<String,Boolean>());
     /**
+     * Assets shown as their still preview for this cycle <em>after having painted earlier</em> — a runtime
+     * freeze, which is a fact about this frame's draw pass and not about the file.
+     *
+     * <p>This set exists because {@link #renderSilentVideoKeys} was doing two jobs and the freeze path needs
+     * only one of them. Its membership both refuses the server tag and suppresses all later decoding of that
+     * asset for the process — the second is right for a clip that never produced a pixel at any rung, and
+     * wrong for a clip that played and then stalled: retiring it to a photograph for the rest of the uptime
+     * is exactly the claim AGENTS.md's freeze rule says a freeze cannot support ("it painted before, so this
+     * says nothing about the file"). So the freeze records its refusal here, where the tag gate listens and
+     * {@code isRenderSilent} does not, and the next rotation hands these bytes to a player again — a
+     * re-decoded clip being the smaller error this repo already accepts over a retired healthy one.
+     */
+    private final Set<String> stillSubstitutedKeys =
+            Collections.newSetFromMap(new ConcurrentHashMap<String,Boolean>());
+    /**
      * Backend warnings already shown, keyed by backend id, config fingerprint and the warning
      * text itself. A failing pool makes {@link #rebuildPool} run again on every tick, so
      * without this a degraded backend would toast once per rotation interval. Keying on the
@@ -302,6 +349,29 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
 
     /** Remote downloads currently in flight; gates progress forwarding to the UI. */
     private final AtomicInteger activeDownloads = new AtomicInteger(0);
+    /**
+     * Which body's bytes the bar may describe, or {@code null} while nothing owns it.
+     *
+     * <p>One OkHttpClient is shared by everything this class fetches, and its progress interceptor is bound
+     * per client rather than per acquisition — so <em>every</em> response body read on any thread lands in
+     * {@link #clientProgressUpdates} carrying its own {@code bytesRead}/{@code contentLength}: a background
+     * prefetch, the {@code Range: bytes=0-0} probe that sizes a transcode, a thumbnail, a paged asset
+     * listing, a tag call. Drawing the last fraction that spoke is a bar that animates backwards and
+     * forwards inside its first third and never completes — several denominators, alternating. That was
+     * rare enough to pass unnoticed while {@code downloadMutex} serialised the byte copy app-wide; taking
+     * the socket out of that lock on 2026-12-04 (the UI thread had been waiting on it) made two bodies
+     * streaming at once the ordinary case, and this is the half of that change which had to come with it.
+     *
+     * <p>{@link #READING_TRANSFER} says which body the <em>calling</em> thread is draining. Every HTTP call
+     * in this app is synchronous — {@code execute()} and a caller-thread read of {@code byteStream()}, no
+     * {@code enqueue()} anywhere — so the thread that asked for a response is the thread that consumes it,
+     * which makes thread identity a sound attribution and a URL an unsound one (two attempts on one asset
+     * fetch the same address). An uncounted transfer never claims and never moves the fill; the first
+     * counted one to arrive holds it, and a counted transfer whose predecessor has finished takes over on
+     * its next event rather than through a live-set nobody would keep current.
+     */
+    private final AtomicReference<Object> barTransfer = new AtomicReference<>();
+    private final ThreadLocal<Object> READING_TRANSFER = new ThreadLocal<>();
 
     private final Random random;
     @Nullable private final List<MediaBackend> fixedBackends;
@@ -732,8 +802,12 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
             } else if (entry.isWeb()) {
                 backend = new WebsiteBackend(entry);
             } else if (entry.isFlickr()) {
+                // `this` twice on purpose: the backend needs the manager for deletion and tagging, and the
+                // progress listener for the download bar. MediaManager is both, but they are different
+                // promises — a Flickr original that raises the count and reports nothing would leave the
+                // indicator's window open with nothing able to fill it.
                 backend = new FlickrMediaBackend(entry,
-                        filesDir == null ? null : new File(filesDir, "backends"), this);
+                        filesDir == null ? null : new File(filesDir, "backends"), this, this);
             }
             if (backend == null) {
                 Log.w(TAG, "rebuildPool: unknown backend type '" + entry.type + "' for '"
@@ -1530,10 +1604,16 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
         if (cacheFile.exists() && cacheFile.length() > 0) {
             if (MediaIntegrity.isCacheFileUsable(cacheFile, source.expectedChecksum, source.expectedBytes)) {
                 if (fallback) {
+                    // Refresh the header on a cache hit, not only on a landing. The original's entry is
+                    // rewritten on every hit just below, so a fallback remembered once at download time
+                    // would have no point at which replaced bytes under the same name could correct it —
+                    // and `answered()` is not a staleness gate, only a refusal to remember a file that could
+                    // not be read. One moov parse on the acquisition thread, which is where reading a file
+                    // belongs; the alternative is the display path opening it on the draw thread instead.
+                    rememberVideoFacts(asset, cacheFile);
                     return cacheFile;
                 }
-                VideoHeaderProbe.Probe probe = asset.type == MediaType.VIDEO
-                        ? VideoHeaderProbe.probe(cacheFile) : null;
+                VideoHeaderProbe.Probe probe = rememberVideoFacts(asset, cacheFile);
                 String reason = MediaCompatibility.incompatibleReasonForFile(
                         asset.type, cacheFile, probe);
                 if (reason == null) {
@@ -1585,7 +1665,15 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
         // Raised outside the try on purpose: the finally retires the count unconditionally, so a
         // throw between the two would leave it permanently one short of the truth — and no later
         // download would ever be seen at the zero that clears the progress bar.
+        //
+        // The bar token is installed in the same statement for the same reason: a body read between the
+        // increment and the claim would be a counted transfer whose bytes attributed to nobody, which is
+        // the drop-the-bar failure mode in the other direction. A prefetch (reportProgress == false)
+        // claims nothing and leaves READING_TRANSFER unset on its thread, which is what keeps its bytes
+        // off the indicator even while a counted download is up.
+        Object barToken = null;
         if (reportProgress) {
+            barToken = new Object();
             activeDownloads.incrementAndGet();
         }
         try {
@@ -1614,6 +1702,14 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                     throw new MediaDownloadFailedException(e);
                 }
 
+                // The bar's attribution window: from here to the copy's finally, every byte this thread reads
+                // belongs to the transfer the indicator describes. Installed <em>after</em> open() rather than
+                // for the whole acquisition because the client can make other calls on this very thread inside
+                // it — a login POST, a 401 re-login, a server-version probe — and their JSON bodies would
+                // otherwise be attributed to a 400 MB download and drawn as their own near-instant 100%.
+                if (barToken != null) {
+                    READING_TRANSFER.set(barToken);
+                }
                 // Stream to a part, OUTSIDE the lock: see downloadMutex for why the copy may not hold it.
                 // The bytes are not visible under their final name until the swap below, which also means a
                 // process killed mid-download can no longer leave a truncated file at the cache name for the
@@ -1665,6 +1761,10 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                         downloadMutex.unlock();
                     }
                 } finally {
+                    // Out of the attribution window the moment this attempt stops draining bytes: the gates
+                    // and the next attempt's open() run from here on, and anything they fetch over HTTP is not
+                    // this transfer — a stale token would report it as though it were.
+                    READING_TRANSFER.remove();
                     retirePart(partFile);
                     // After a successful swap there is nothing at this path to collect; after any abrupt
                     // exit — a RuntimeException out of the writer, a failed rename onto a busy name — this is
@@ -1700,8 +1800,7 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                                 + cacheFile.getName(), e);
                     }
                     if (!fallback) {
-                        VideoHeaderProbe.Probe probe = asset.type == MediaType.VIDEO
-                                ? VideoHeaderProbe.probe(cacheFile) : null;
+                        VideoHeaderProbe.Probe probe = rememberVideoFacts(asset, cacheFile);
                         String reason = MediaCompatibility.incompatibleReasonForFile(
                                 asset.type, cacheFile, probe);
                         if (reason != null) {
@@ -1723,6 +1822,17 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                                 return null;
                             }
                         }
+                    } else {
+                        // Remember the degraded artifact's header too. The gates above stay original-only —
+                        // they decide <em>which source to fetch</em>, and this file was fetched because they
+                        // already decided — but the probe cache is not a gate: it is what lets the display
+                        // path ask what these bytes are instead of opening the file on the thread whose draw
+                        // pass releases this clip's buffers. Skipping the fallback used to be harmless while
+                        // a degraded clip was a rarity; with every non-native aspect and every descended
+                        // ladder landing there, it had become the common display, quietly re-probing on the
+                        // UI thread once per showing. Safe because the cache is keyed by cache name, and
+                        // `cacheFileName(…, fallback)` gives this artifact its own name.
+                        rememberVideoFacts(asset, cacheFile);
                     }
                     return cacheFile;
                 }
@@ -1738,6 +1848,13 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
             }
         } finally {
             if (reportProgress) {
+                // Thread-local first: this thread is going back to the pool, and a stale token would
+                // attribute some later transfer's socket reads to a download that already ended.
+                READING_TRANSFER.remove();
+                // Only the incumbent can release the bar — a second counted transfer that never claimed it
+                // must not blank the fill of the one that did. Whoever is left running takes the bar on its
+                // next event, so handing off needs no registry of live transfers to stay current.
+                barTransfer.compareAndSet(barToken, null);
                 releaseActiveDownload(activeDownloads, downloadProgressListener.get());
             }
         }
@@ -1814,6 +1931,13 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
             if (file.exists() && !file.delete()) {
                 Log.w(TAG, "deleteCachedFile: could not delete " + file.getAbsolutePath());
             }
+            // The header read out of these bytes goes with them. Both unlink routes need this line: the
+            // ladder's rungs go through {@link #removeFromCache}, while the sweep that discards a degraded
+            // source which turned out to be the original under another name comes through here — and now
+            // that fallback artifacts are remembered too, that route was the one that could leave a probe
+            // describing nothing. Removal rather than invalidation, because the name is the key: a file
+            // deleted and later re-fetched lands under the same name with different bytes.
+            probeByCacheName.remove(file.getName());
         } finally {
             downloadMutex.unlock();
         }
@@ -2122,6 +2246,11 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
             } else {
                 removePartFor(file);
                 MediaIntegrity.deleteSidecar(file);
+                // These bytes are going away, so what was read out of them goes too: the probe cache is
+                // keyed by this name, and an entry left behind would describe a file that no longer exists
+                // until the ceiling happened to sweep it. Outside the mutex, because the map is concurrent
+                // and a removal here must never be able to wait on a socket for the sake of a cache miss.
+                probeByCacheName.remove(file.getName());
                 if (file.exists() && !file.delete()) {
                     Log.w(TAG, "removeFromCache: could not delete " + file.getAbsolutePath());
                 }
@@ -2187,6 +2316,12 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
      *                     because a frame that produced no pixels has already been judged by this
      *                     device once and a server that cannot answer with a preview is not the user's
      *                     problem to be tagged for.
+     * @param silentDescent the descent that arrived here left its rung because that rung put <b>nothing</b>
+     *                      on the panel rather than because it was refused. Every dead end below folds it
+     *                      into its own tag decision (one {@code mayTag}), because "the preview would not
+     *                      arrive" and "the server has no preview" are statements about the server, and a
+     *                      clip that was painting a lap ago has already been failed by this device, not by
+     *                      its own bytes.
      */
     private void displayFallbackSource(final Activity activity, final String assetKey,
                                        final boolean isVideo, final boolean tagOnDeadEnd,
@@ -2204,6 +2339,18 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                     Log.w(TAG, "displayFallbackSource: no backend for asset " + key);
                     return;
                 }
+                // A descent that nobody refused says nothing about the file, whichever door it reaches.
+                // `tagOnDeadEnd` is the ladder's tag authority, and until now it was the ONLY test at three
+                // of these four doors — so a clip that had been painting and then stalled could still be
+                // written up as `EO1_INCOMPATIBLE` in the operator's library because the server would not
+                // name a preview, or because the preview's bytes would not arrive. Both of those are facts
+                // about a server and a wire, and AGENTS.md already rules a failure with a cause out of the
+                // asset-verdict path for exactly this reason. The fourth door,
+                // `finishWithoutDistinctSource`, keeps its own reading: it is the designed render-silent
+                // dead end and it branches on `silentDescent` itself. Withholding both verdicts here means
+                // the next rotation tries these bytes again, which is the direction this repo takes whenever
+                // the alternative is retiring something healthy on a guess.
+                final boolean mayTag = tagOnDeadEnd && !silentDescent;
                 MediaAsset asset = fallbackAssetFor(key, isVideo, held);
                 MediaSource source;
                 try {
@@ -2211,20 +2358,26 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                 } catch (Exception e) {
                     Log.w(TAG, "displayFallbackSource: " + key, e);
                     postDebugInformation("Thumbnail", "Failed to get thumbnail for asset: " + key, key);
-                    if (tagOnDeadEnd) {
+                    if (mayTag) {
                         tagAssetAsIncompatible(key);
                     }
                     return;
                 }
                 if (hasNoDistinctFallback(key, asset, source, isVideo, noTranscodeVideoKeys)) {
+                    // `mayTag`, not `tagOnDeadEnd`: one authority decides whether a dead end may speak for
+                    // the file, so a future door cannot reintroduce the split this comment block is about.
                     finishWithoutDistinctSource(activity, key, asset, activity.getCacheDir(), isVideo,
-                            tagOnDeadEnd, silentDescent, "not fetching a second copy");
+                            mayTag, silentDescent, "not fetching a second copy");
                     return;
                 }
                 if (source == null || source.opener == null) {
                     Log.i(TAG, "displayFallbackSource: backend '" + backend.getId()
                             + "' has no fallback for " + key);
-                    if (tagOnDeadEnd) {
+                    // Not the render-silent door either: there is no still preview to substitute, so
+                    // recording the verdict would retire the clip for the process while showing it as
+                    // nothing. AGENTS.md documents this rung as a dead end that stays visible in the log
+                    // only, retried next cycle — and that is what a withheld tag leaves behind.
+                    if (mayTag) {
                         tagAssetAsIncompatible(key);
                     }
                     return;
@@ -2240,7 +2393,7 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                     if (thumbnail != null && source.isVideoPlayback() && asset.sizeBytes != null
                             && thumbnail.length() == asset.sizeBytes.longValue()) {
                         finishWithoutDistinctSource(activity, key, asset, cacheDir, isVideo,
-                                tagOnDeadEnd, silentDescent, "the fetched copy is the original");
+                                mayTag, silentDescent, "the fetched copy is the original");
                         return;
                     }
                     final File shown = thumbnail;
@@ -2259,9 +2412,11 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                         }
                     });
                 } catch (Exception e) {
+                    // Includes a caused MediaDownloadFailedException: the preview's bytes did not arrive,
+                    // which is the wire talking, not the clip.
                     Log.w(TAG, "displayFallbackSource: " + key, e);
                     postDebugInformation("Thumbnail", "Failed to get thumbnail for asset: " + key, key);
-                    if (tagOnDeadEnd) {
+                    if (mayTag) {
                         tagAssetAsIncompatible(key);
                     }
                 }
@@ -2297,6 +2452,37 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
         return true;
     }
 
+    /**
+     * Whether this asset was shown as a still after a runtime freeze — a refusal of the tag, nothing more.
+     */
+    public boolean isStillSubstituted(String assetKey) {
+        return assetKey != null && stillSubstitutedKeys.contains(assetKey);
+    }
+
+    /**
+     * Refuses the server tag for an asset that <em>had</em> been putting frames on the panel and then
+     * stopped, without retiring the file. The freeze path's record: see {@link #stillSubstitutedKeys} for why
+     * {@link #noteRenderSilent} is the wrong verb here, and {@link #tagAssetAsIncompatible} for the gate that
+     * makes this set load-bearing rather than cosmetic.
+     *
+     * @return true the first time this key is recorded, so the caller states it once
+     */
+    public boolean noteStillSubstituted(String assetKey) {
+        if (assetKey == null) {
+            return false;
+        }
+        if (!stillSubstitutedKeys.add(assetKey)) {
+            return false;
+        }
+        Log.i(TAG, "noteStillSubstituted: " + assetKey + " painted, then stopped compositing; shown as its"
+                + " still for this cycle and retried next one — nothing concluded about the file, and the"
+                + " backend will not be tagged for it this process");
+        // No debug-board row here on purpose: the board row belongs to the refusal, in
+        // tagAssetAsIncompatible, which is the door an operator would otherwise have to trust was closed.
+        // Two rows for one episode would also disagree about which event was being reported.
+        return true;
+    }
+
     /** Displays a render-silent video as its still preview. Idempotent; records nothing. */
     public void showRenderSilentStill(Activity activity, String assetKey) {
         displayFallbackSource(activity, assetKey, false, false, false);
@@ -2324,7 +2510,14 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
         Log.i(TAG, "displayFallbackSource: " + key + " has no degraded source distinct from its"
                 + " original (" + why + ")");
         if (silentDescent && isVideo) {
-            noteRenderSilent(key);
+            // A clip that had been painting and then stopped is already in the refusal set — stated by the
+            // freeze rung, which is the only place that knows it painted. Such a key is not promoted to a
+            // retirement here, because this door cannot tell the two silences apart and the freeze's answer
+            // ("the ladder ran out, nothing was refused, and the file was working a minute ago") is not a
+            // verdict that suppresses every later attempt for the process.
+            if (!isStillSubstituted(key)) {
+                noteRenderSilent(key);
+            }
             showRenderSilentStill(activity, key);
             return;
         }
@@ -2346,6 +2539,17 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
      */
     @Override
     public void tagAssetAsIncompatible(final String assetKey) {
+        if (isStillSubstituted(assetKey)) {
+            // The freeze case: the tag is refused without retiring the clip, because a file that was drawing
+            // a lap ago has not been failed by this device — its compositor has. See the set's javadoc for
+            // why this cannot be folded into the render-silent gate below: the two differ in exactly the one
+            // consequence that matters to the wall, whether the next rotation tries these bytes again.
+            Log.i(TAG, "tagAssetAsIncompatible: " + assetKey + " froze mid-play on this device; refusing the"
+                    + " tag and leaving the asset in the video rotation");
+            postDebugInformation("Incompatible", "skipped " + assetKey
+                    + " — froze after painting; tag refused, asset retried next cycle", assetKey);
+            return;
+        }
         if (isRenderSilent(assetKey)) {
             // Refused on purpose, and checked here rather than at each call site because this is the
             // one verdict that must never reach the server. A render-silent clip is displayed as its
@@ -2493,6 +2697,48 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
     }
 
     /** Duration in ms of a previously-shown video, or -1 when unknown. */
+    /**
+     * Probes an original's header once, remembers what it said for the display path, and returns the probe
+     * for the caller's own gates. Null for anything that is not a video.
+     */
+    @Nullable
+    private VideoHeaderProbe.Probe rememberVideoFacts(MediaAsset asset, File cacheFile) {
+        if (asset.type != MediaType.VIDEO) {
+            return null;
+        }
+        VideoHeaderProbe.Probe probe = VideoHeaderProbe.probe(cacheFile);
+        // An unanswered probe is returned but not remembered: probe() answers a missing or truncated file
+        // with a sentinel rather than null, and caching that would let a file that vanished mid-write have
+        // its nothing remembered — the one thing that would make this cache able to change an answer, which
+        // the field's javadoc promises it cannot. A later display re-probes and may find the bytes back.
+        if (probe != null && cacheFile != null && probe.answered()) {
+            if (probeByCacheName.size() >= PROBE_CACHE_ENTRIES) {
+                // Not an LRU, deliberately: see the field. A miss re-reads a header; a leak costs heap on the
+                // one partition of memory this app has to share with a decoder.
+                probeByCacheName.clear();
+            }
+            probeByCacheName.put(cacheFile.getName(), probe);
+        }
+        return probe;
+    }
+
+    /**
+     * The header probe taken for {@code cacheFile} when it was acquired, or null if nothing probed it. Read
+     * from the UI thread, which is the whole point: the display path asks instead of re-opening the file. A
+     * probe is immutable value data, so handing the same object to two callers changes nothing.
+     *
+     * <p>The argument is a file and not an asset key, and that is the whole of why this method can be trusted
+     * for a clip at any rung: {@code _fb.mp4} and {@code .mp4} are different bytes and are asked about
+     * separately. A caller holding only an asset could not use this, and should re-probe rather than guess.
+     */
+    @Nullable
+    public VideoHeaderProbe.Probe cachedVideoProbe(@Nullable File cacheFile) {
+        if (cacheFile == null) {
+            return null;
+        }
+        return probeByCacheName.get(cacheFile.getName());
+    }
+
     public int getVideoDurationMs(String assetKey) {
         if (assetKey == null) {
             return -1;
@@ -2627,12 +2873,17 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
     @Override
     public void clientProgressUpdates(long bytesRead, long contentLength, boolean done,
                                       @Nullable HttpUrl url) {
-        // An early-out, not the guarantee. Local playback and catalog fetches must not move the bar,
-        // and skipping them here keeps a per-read callback from posting to the UI thread all day. It
-        // cannot be the rule: the listener is bound per HTTP client rather than per acquisition, so a
-        // prefetch — which never raises the count — reaches this method too, and passes whenever some
-        // other download happens to be up. The authoritative test is in MainActivity.
-        if (activeDownloads.get() <= 0) {
+        // Whose body this is, decided before anything else: the interceptor is bound per HTTP client rather
+        // than per acquisition, so prefetches, size probes, thumbnails and paged listings all arrive here
+        // with fractions of their own. See barTransfer for why thread identity is the honest key.
+        Object mine = READING_TRANSFER.get();
+        if (mine != null && barTransfer.get() == null) {
+            barTransfer.compareAndSet(null, mine);
+        }
+        if (!barReportsTransfer(barTransfer.get(), mine)) {
+            // Either this thread is not draining a counted body at all, or it lost the window to the
+            // transfer that claimed it first — including the race where two counted threads both found the
+            // window empty: the loser reports nothing, so a second denominator never enters the fill.
             return;
         }
         ApiServiceGenerator.ProgressListener progressListener = downloadProgressListener.get();
@@ -2642,9 +2893,23 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
     }
 
     /**
-     * Forwards the end of the download window to the Activity, ungated — the byte events above are
-     * gated on {@link #activeDownloads}, and by the time this arrives the count is zero, which is
-     * the very fact being reported. Dropping it here is what left a bar on screen forever.
+     * Whether an event drained by {@code mine} may move the bar while {@code owner} holds it.
+     *
+     * <p>Extracted because the rule is the whole product and each of its two halves has been reported as a
+     * bug: an uncounted body reports nothing ({@code null} matches nothing, not even an empty window —
+     * otherwise a prefetch's or a login's ramp would speak whenever nothing else had claimed the bar), and a
+     * counted peer never displaces the incumbent. A bar that reports one denominator cannot go backwards;
+     * one that reports whoever shouted last can, and did.
+     */
+    static boolean barReportsTransfer(@Nullable Object owner, @Nullable Object mine) {
+        return mine != null && owner == mine;
+    }
+
+    /**
+     * Forwards the end of the download window to the Activity, ungated — the byte events above are gated on
+     * <em>attribution</em> (only the transfer holding the bar reports), and by the time a close arrives that
+     * transfer's token is no longer the owner, so a gate on either test would drop the one fact this event
+     * carries. Dropping it is what left a bar on screen forever.
      *
      * <p>Nothing calls this yet — the close is raised below, where the count is retired. It exists
      * because {@link MediaManager} is a {@code ProgressListener} to its own backends, so it must

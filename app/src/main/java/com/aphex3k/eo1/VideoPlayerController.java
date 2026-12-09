@@ -47,19 +47,33 @@ public interface VideoPlayerController {
     int getDuration();
 
     /**
-     * Whether this engine can prove that a frame reached the screen. Where it cannot, the caller must
-     * not wait for {@link #getLastFrameAtMs()} to move — there is nothing behind it.
+     * Age of the last composited frame when the engine cannot see one at all — TsPlayer, and any caller
+     * reporting a clip that is not on the panel. Distinct from {@code 0}, which is a real age: a frame that
+     * arrived this instant.
+     */
+    long NO_FRAME = -1L;
+
+    /**
+     * Whether this engine can prove that a frame reached the screen. Where it cannot, every reading of
+     * {@link #getLastFrameAgeMs()} is {@link #NO_FRAME} forever — there is nothing behind it, so a caller
+     * must not arm anything that waits for that value to change.
      */
     boolean supportsPaintSignal();
 
     /**
-     * Wall-clock milliseconds of the last composited video frame, or 0 when none has arrived since the
-     * current data source was set. Meaningless unless {@link #supportsPaintSignal()} is true.
+     * Milliseconds since the last composited video frame, or {@link #NO_FRAME} when none has arrived since
+     * the current data source was set. Meaningless unless {@link #supportsPaintSignal()} is true.
      *
      * <p>Polled rather than delivered as a callback on purpose: {@link #release()} detaches the listener,
      * so a callback-only signal would go quiet during exactly the handoffs that need it.
+     *
+     * <p>An age, not a timestamp, and measured against {@code SystemClock.elapsedRealtime()}: a caller that
+     * received a stamp would have to pick a clock to subtract from, and this app's rules — gate 4 of
+     * docs/TRUST.md, and the threshold in {@code MainActivity.runVideoWatchdogCheck} — say that no interval
+     * this app decides on may be wall-clock. The value is computed where the stamp is taken, so the choice
+     * is not available to be made wrongly.
      */
-    long getLastFrameAtMs();
+    long getLastFrameAgeMs();
 
     /**
      * The frame-spacing pair in the single word it was published in: latest interval in the high half,
@@ -74,7 +88,7 @@ public interface VideoPlayerController {
      * record's {@code -1}, past every staleness check there is. A caller cannot get that wrong through an
      * interface that only offers one sample, which is why the pair is not exposed as two numbers.
      *
-     * <p>Where {@link #getLastFrameAtMs()} says when the last buffer arrived, this says whether buffers kept
+     * <p>Where {@link #getLastFrameAgeMs()} says how long ago the last buffer arrived, this says whether buffers kept
      * arriving at an even rate. Read it narrowly: a wide interval is positive evidence that nothing arrived,
      * a small one is <em>not</em> evidence the picture changed, and neither says what the panel showed.
      * {@link FrameGapWindow} carries the account.

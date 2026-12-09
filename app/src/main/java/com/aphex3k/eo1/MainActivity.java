@@ -120,8 +120,6 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
      * it is misread as stalled.
      */
     private static final long VIDEO_RATE_WINDOW_MS = 5000L;
-    // The seam's own thresholds (a tail's headway bound and how far past the end a reading is still
-    // believed) moved to VideoLoopSeamRule with the decision they tune.
     /**
      * How long a video may take to put its first frame on screen. A clip whose bytes are accepted but
      * never composited raises no error and stops no clock, so a deadline on the picture is the only way
@@ -183,6 +181,8 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     private boolean preferTsPlayer;
     /** The three inputs to {@link #preferTsPlayer}, kept so /state can show how it was decided. */
     private String tsSilicon = VideoSilicon.UNKNOWN;
+    /** Which media stack this ROM plays through; {@code unknown} when the property could not be read. */
+    private String mediaPlayerImpl = MediaRuntime.PLAYER_UNKNOWN;
     private String tsGateAxis = "model:denied";
     private boolean tsModelAllows;
     private boolean tsAllowed;
@@ -356,12 +356,6 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     private long mediaManualLoopRestarts;
     private long mediaManualLoopCycleMs = -1;
     private long mediaManualLoopAtMs = -1;
-    /** Measured playback rate of the playing video, x100: 100 is realtime, 60 is 0.6x slow. */
-    private int videoPlaybackRateX100 = -1;
-    /** Spread of the rate windows since this display was armed, and how many there were. */
-    private int videoPlaybackRateMinX100 = -1;
-    private int videoPlaybackRateMaxX100 = -1;
-    private int videoPlaybackRateSamples;
     private LinearProgressIndicator progressIndicator;
     private MqttManager mqttManager;
     /** Read off the web server's worker ({@code /state}'s parked-attempt predicate) and the watchdog's. */
@@ -462,52 +456,11 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     @Nullable private String bannerContent;
     private Runnable videoWatchdogRunnable;
     private String videoWatchdogAssetId = "";
-    /**
-     * The clip this watchdog was armed for, whose file length the loop seam needs for its <em>whole</em>
-     * life. Reading it from the live attempt instead lost the duration the moment another display path
-     * became the attempt — a render-silent asset chosen mid-playback, or a page that took the panel.
-     */
-    @Nullable
-    private volatile PanelDisplay videoWatchdogRecord;
     private File videoWatchdogFile;
     private WeakReference<MainActivity> videoWatchdogActivityReference;
     /** Which rung of the display ladder the armed watchdog is watching; see {@link DisplayStage}. */
     private DisplayStage videoWatchdogStage = DisplayStage.ORIGINAL;
-    private int videoWatchdogLastPosition = -1;
-    private long videoWatchdogLastProgressMs = 0L;
     private boolean videoWatchdogRecoverAttempted = false;
-    /** Start of the window the playback-rate estimate is measured across. */
-    private long videoRateAnchorMs = 0L;
-    private int videoRateAnchorPosition = -1;
-    /**
-     * Start of the <em>previous</em> poll's {@code getCurrentPosition()} call, on
-     * {@link android.os.SystemClock#elapsedRealtime()}, so the interval handed to {@link VideoLoopSeamRule}
-     * runs from the beginning of one query to the end of the next.
-     *
-     * <p>Both halves of that sentence are load-bearing, and each was the subject of a review round.
-     * <b>Start-to-end rather than end-to-end</b> because a position read back from a player can be as old as
-     * the call that produced it: an end-to-end interval is short by the previous query's own duration, and
-     * {@link VideoLoopSeamRule}'s wrap test reads a too-short interval as proof that no lap could have
-     * completed — a healthy wrap reported as a rewind, on exactly the clips whose lap is near one poll.
-     * <b>Monotonic rather than wall</b> for the same reason at one remove: these frames are power-cycled and
-     * run no time sync ({@code docs/TRUST.md} gate 4), so a correction can step the wall clock <em>back</em>
-     * between two samples and shorten the interval while leaving it positive — which is the one case the
-     * rule's own {@code sincePreviousMs > 0} defence cannot see.
-     *
-     * <p>The stall rung and the rate window deliberately keep the wall clock, and neither is immune to a
-     * step — saying "it re-anchors" would be the kind of half-truth this file keeps having to correct. A
-     * <em>backward</em> step is where the two differ: {@code measurePlaybackRate} re-anchors whenever
-     * {@code now} falls behind its own anchor, so it loses that window's sample, while the bare
-     * {@code now - videoWatchdogLastProgressMs} test goes negative and the stall rung simply waits. A
-     * <em>forward</em> step reaches both: the rate window's elapsed grows, so it publishes a low rate that
-     * the attempt keeps in {@code videoPlaybackRateMinX100} forever — a phantom stall in the one field that
-     * is supposed to distinguish a uniformly-late pipeline from a hitching one — and the stall test clears
-     * its threshold on a clip that was never stalled. Both exposures are pre-existing, named, and unfixed
-     * here: this change is about the one subtraction whose error selects a {@code seekTo(0)} on the same
-     * poll, and moving two more measurements onto another clock in the pass that fixes one is how a timing
-     * change stops being reviewable. The switch is one argument at one call site whenever it is wanted.
-     */
-    private long videoWatchdogPrevQueryStartElapsedMs = 0L;
     /**
      * Watches whether the current video display attempt has produced a frame at all. The position
      * watchdog above cannot do this: it is armed from {@code onVideoPrepared} (so an attempt whose
@@ -526,7 +479,14 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     private File videoPaintFile;
     private WeakReference<MainActivity> videoPaintActivityReference;
     private DisplayStage videoPaintStage = DisplayStage.ORIGINAL;
-    private long videoPaintStartMs;
+    /**
+     * When this attempt's paint window opened, on the uptime clock — like every other interval this app
+     * decides on. The name carries the clock because the value bounds a verdict: a window measured against
+     * the wall clock would let one forward correction expire a healthy clip's deadline early — and the rung
+     * that fires is {@link RenderSilentVerdict}, not a log line — while a backward one would hold the poll
+     * open past the timeout for no reason. Neither direction is what the field claims to measure.
+     */
+    private long videoPaintStartElapsedMs;
     /** Latched once a frame of this attempt is on screen, so a later freeze is not a never-painted. */
     private volatile boolean videoPaintProduced;
     /** Whether the photo underneath has been stepped aside yet for this attempt. */
@@ -545,14 +505,8 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
      * than granting one, and it is stated here because the name says "at arm".
      */
     private volatile int videoPaintPositionAtArmMs = -1;
-    /**
-     * What the player's info callbacks have to say, and how often they get to say it. Written from
-     * {@link VideoPlayerListener#onInfo(int, int)} and flushed by every {@code "video"} row in this class —
-     * which is all on the main thread, because that is where MediaPlayer delivers its event callbacks, so the
-     * object needs no synchronisation and none of its fields are volatile.
-     */
-    private final VideoInfoReport videoInfoReport = new VideoInfoReport();
-    private long videoPaintPausedMs;
+    /** When an unpainted attempt was parked, on the same clock as {@link #videoPaintStartElapsedMs}. */
+    private long videoPaintPausedElapsedMs;
     /** True after Immich slideshow / MQTT / version check have been started for this resume. */
     private boolean coreLoopStarted = false;
     /**
@@ -636,6 +590,17 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     private volatile long downloadStartedAtMs = 0L;
     /** Last byte-level progress event; lets a dead download stop counting as "in flight". */
     private volatile long downloadProgressAtMs = 0L;
+    /**
+     * The fill currently on screen, so a window can be drawn monotonically. UI thread only, and the only
+     * writer besides {@link #hideDownloadBar()}, which is what resets it — reading it off the view would
+     * return the value a {@code ValueAnimator} is mid-way through, not the one the last event asked for.
+     *
+     * <p>It exists because a transfer's own events are not monotonic either: a retry inside one counted
+     * acquisition ({@code MAX_DOWNLOAD_ATTEMPTS}) opens a <em>new</em> response body, and each body counts
+     * its bytes from zero. Without a carried high-water, the attempt-2 restart redraws a 400 MB download at
+     * 2% and the operator watches the bar run backwards.
+     */
+    private int downloadBarShownPermille = -1;
     /**
      * OkHttp's read timeout is 25s, so past this much silence the response body is gone (finished,
      * failed, or abandoned) even though no {@code done} event ever arrived. Without this the marker
@@ -753,6 +718,10 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         this.tsSilicon = VideoSilicon.classify(Build.HARDWARE, Build.BOARD, tsBoardPlatform);
         this.tsAllowed = VideoSilicon.allowsTsPlayer(tsSilicon, tsModelAllows);
         this.tsGateAxis = VideoSilicon.decidingAxis(tsSilicon, tsModelAllows);
+        // Read once, here, for the same reason the silicon is: it is a hidden-class property read, and a
+        // display path that reached for it every attempt would be adding reflective work to the thread that
+        // has to draw. It is also the fact that decides what a silent position means (NoFrameEvidence).
+        this.mediaPlayerImpl = MediaRuntime.playerImplementation();
 
         mediaPlayerController = new MediaPlayerController(mediaPlayerVideoView);
         tsPlayerController = new TsPlayerController(tsVideoView);
@@ -2341,24 +2310,15 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     }
 
     /**
-     * Writes one {@code "video"} row, with the player's folded info events immediately above it.
+     * Writes one {@code "video"} row.
      *
-     * <p>Every row the video paths write goes through here rather than calling the writer directly, because
-     * the fold's placement is the point: {@link VideoInfoReport} suppresses the repeats of a renderer's
-     * first-frame signal and reports them as one counted line, and that line is only evidence if it lands
-     * beside the row that closed its window — the same reason {@code BrightnessManager} writes
-     * {@code brightness samples folded} above the triple that flushes it.
-     *
-     * <p>A method rather than a flag because the flush is trivial to forget at a new call site, and a
-     * forgotten flush does not fail: it just quietly attributes a window of restarts to whichever row happens
-     * to come next, or to none. The fold is a <em>take</em>, so the first writer after the window closes
-     * carries it and no row can carry it twice.
+     * <p>One method for every writer of the key so the attribution and the scoping stay in one place — the
+     * row lives under {@code DebugBoard.VIDEO_SCOPED}, so it renders only while that asset is up as a video.
+     * It used to flush {@code VideoInfoReport}'s folded renderer-restart window above itself; the info
+     * listener that produced those events is no longer registered at all, which retires the fold with its
+     * producer instead of folding a signal nobody asks for.
      */
     private void writeVideoRow(String value) {
-        String folded = videoInfoReport.takeFoldedLine();
-        if (!folded.isEmpty()) {
-            debugInformationProvided(new DebugInformation(VideoInfoReport.FOLDED_KEY, folded));
-        }
         debugInformationProvided(new DebugInformation("video", value));
     }
 
@@ -3238,9 +3198,13 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
 
     /**
      * @param silentDescent true when the rung above was left because it put <b>nothing</b> on the panel
-     *                      rather than because it refused the file. Only the paint watchdog can say so,
-     *                      and the dead end at the bottom of the ladder means two different things
-     *                      depending on it — see {@code MediaManager#displayThumbnailAsset}.
+     *                      rather than because it refused the file. Two callers can say so — the paint
+     *                      watchdog, and the freeze look on a clip that was painting a lap ago — and the
+     *                      dead end at the bottom of the ladder means two different things depending on it:
+     *                      bytes that were refused are a verdict on the file and get tagged, bytes that were
+     *                      accepted and never reached the screen are a fact about this device and are not.
+     *                      See {@code MediaManager#displayThumbnailAsset}, and the silent branch of
+     *                      {@link #playbackFallback} for where that difference is enforced.
      */
     private void assetFallback(String assetId, WeakReference<MainActivity> activityReference,
                                boolean isVideo, File file, DisplayStage stage,
@@ -3361,6 +3325,34 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             }
             return;
         }
+        if (stage == DisplayStage.FALLBACK && silentDescent) {
+            // The rungs ran out and nobody ever <em>refused</em> these bytes — each accepted them and put
+            // nothing on the panel, which is a statement about this frame's draw pass and not about the file.
+            // So this dead end must not reach the server: a wrongly-written EO1_INCOMPATIBLE outlives the
+            // frame that made it. `isVideo` is tested inside the branch, not folded into its condition, so a
+            // silent descent can never fall through to the tag below — the only thing standing between a new
+            // silent producer and an operator's library would otherwise be an inference made at the two call
+            // sites, ~1600 lines away.
+            //
+            // What is recorded is the refusal, not the retirement. A clip that was drawing a lap ago has not
+            // been failed by this device — its compositor has — so retiring it to a photograph for the rest
+            // of the uptime would be exactly the claim AGENTS.md's freeze rule forbids. `noteStillSubstituted`
+            // is the set that refuses the tag without suppressing the next attempt, and the artifact stays on
+            // disk, because a file nothing was proven about has not earned the delete below either.
+            MainActivity target = activityReference.get();
+            if (isVideo) {
+                Log.w(TAG, "playbackFallback: " + assetId + " painted, then produced nothing at either rung;"
+                        + " showing its still for this cycle, refusing the tag, retrying next cycle");
+                mediaManager.noteStillSubstituted(assetId);
+                if (target != null) {
+                    mediaManager.showRenderSilentStill(target, assetId);
+                }
+            } else {
+                Log.w(TAG, "playbackFallback: " + assetId + " reached the last rung without anything being"
+                        + " refused; retried, and no tag");
+            }
+            return;
+        }
         if (stage == DisplayStage.FALLBACK) {
             // Both rungs failed. Flag it for the operator — who can regenerate the asset's
             // thumbnails in Immich or drop it from the frame's albums — and let the next tick
@@ -3422,21 +3414,9 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             videoWatchdogRunnable = null;
         }
         videoWatchdogAssetId = "";
-        videoWatchdogRecord = null;
         videoWatchdogFile = null;
         videoWatchdogActivityReference = null;
-        videoWatchdogLastPosition = -1;
-        videoWatchdogLastProgressMs = 0L;
         videoWatchdogRecoverAttempted = false;
-        videoRateAnchorMs = 0L;
-        videoRateAnchorPosition = -1;
-        videoWatchdogPrevQueryStartElapsedMs = 0L;
-        // No watchdog, no measurement: TsPlayer skips this arm entirely, so leaving the previous
-        // MediaPlayer asset's rate standing would attribute it to a clip that was never watched.
-        videoPlaybackRateX100 = -1;
-        videoPlaybackRateMinX100 = -1;
-        videoPlaybackRateMaxX100 = -1;
-        videoPlaybackRateSamples = 0;
     }
 
     private void startVideoWatchdog(String assetId, File file,
@@ -3449,27 +3429,17 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             writeVideoRow("watchdog skipped (no asset id)");
             return;
         }
-        // TsPlayer getCurrentTime/duration are unreliable; position stalls false-trigger
-        // MediaPlayer fallback and break looping. TsVideoView owns health via status poll.
+        // TsPlayer's .so offers no per-frame callback, so getLastFrameAgeMs() answers NO_FRAME there for
+        // every clip, and the guard below would reschedule this look forever. TsVideoView owns its own
+        // health via the native status poll; arming this on that engine would only ever be a false positive.
         if (videoPlayer == tsPlayerController) {
             writeVideoRow("watchdog skipped (TsPlayer)");
             return;
         }
-        // The clip this player was handed — the same authority the panel derivation uses — falling back to
-        // the attempt only if ownership was already cleared by an interleaved promotion.
-        PanelDisplay playing = videoCompositing != null ? videoCompositing : attempt;
-        videoWatchdogRecord = playing != null && playing.showsVideo() && assetId.equals(playing.assetKey)
-                ? playing : null;
         videoWatchdogAssetId = assetId;
         videoWatchdogFile = file;
         videoWatchdogActivityReference = activityReference;
         videoWatchdogStage = stage;
-        videoWatchdogLastPosition = -1;
-        videoWatchdogLastProgressMs = System.currentTimeMillis();
-        // Stamped here rather than left at zero so the first poll's interval is a poll and not the device's
-        // uptime. Nothing can fire on that poll anyway — there is no previous reading — but an interval that
-        // means "since boot" is the kind of value a later edit would have to remember is inert.
-        videoWatchdogPrevQueryStartElapsedMs = android.os.SystemClock.elapsedRealtime();
         videoWatchdogRecoverAttempted = false;
         scheduleVideoWatchdogCheck();
     }
@@ -3482,6 +3452,38 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         handler.postDelayed(videoWatchdogRunnable, VIDEO_WATCHDOG_POLL_MS);
     }
 
+    /**
+     * One passive look at whether the clip this attempt is playing is still reaching the screen.
+     *
+     * <p>It reads a volatile and nothing else. Everything it used to call — {@code getCurrentPosition()} and
+     * {@code getDuration()} every tick, and the seam decision built from them — is gone, because on a board
+     * with one compositing plane (an EO1: {@code tsGate}, always) this obligation ran on the thread whose
+     * draw pass is what releases the renderer's buffers. A position read that waits inside the player for
+     * seconds is indistinguishable, from the picture's point of view, from the stall it was installed to
+     * notice; the stall snapshot of 2026-12-02
+     * ({@code report-1796275547806}) caught the main thread RUNNABLE in exactly that call, in the same frame
+     * of this method, with the kernel putting it in {@code binder_thread_read}. What the polling knew, the
+     * composited-frame stamp knows: a clip that is playing has buffers arriving, and a clip that is not has
+     * none — which is this file's own rule ("video health is judged by pixels") applied to the watcher
+     * rather than only to the watched.
+     *
+     * <p>Three consequences, said here rather than discovered in a later review round:
+     * <ul>
+     *   <li><b>Mid-lap truncation is the platform's to decide.</b> With {@code setLooping(true)} the player
+     *       loops inside itself, so the app no longer seeks a running player on a schedule. The sub-second
+     *       tail question retires with {@code VideoLoopSeamRule}, and the cost is stated in AGENTS.md:
+     *       under a second of media per lap, on the class of clip where the player's floored duration was
+     *       shorter than the file's.</li>
+     *   <li><b>The media-clock ratio series has no sampler.</b> {@code playbackRate*} is deleted with
+     *       {@code measurePlaybackRate}, not left frozen at its last value — the standing rule for a field
+     *       whose producer died.</li>
+     *   <li><b>A freeze is recovered once, then handed to the ladder.</b> The single {@code seekTo(0)} below
+     *       is an action, not a poll, and only fires after 8 seconds of nothing arriving; the look after it
+     *       descends. A clip that stalls in mid-lap is therefore degraded rather than silently retried
+     *       forever, and nothing is remembered about the file, because a runtime freeze says nothing about
+     *       the file.</li>
+     * </ul>
+     */
     private void runVideoWatchdogCheck() {
         if (videoWatchdogRunnable == null || videoWatchdogAssetId.isEmpty()) {
             return;
@@ -3501,159 +3503,63 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             return;
         }
 
-        long queryStartElapsedMs = android.os.SystemClock.elapsedRealtime();
-        int position = videoPlayer.getCurrentPosition();
-        long now = System.currentTimeMillis();
-        long queryEndElapsedMs = android.os.SystemClock.elapsedRealtime();
-        measurePlaybackRate(position, now);
-
-        // Both questions below are about the previous poll, so they have to be answered before the
-        // bookkeeping replaces those readings.
-        int previousPositionMs = videoWatchdogLastPosition;
-        // An UPPER bound on the media time between the two position values: start of the previous query to
-        // end of this one, not end to end, and on a monotonic clock. VideoLoopSeamRule reads it as "a
-        // completed lap could not have happened in that interval", so every error in the SHORTENING direction
-        // reports a healthy wrap as a rewind and seeks away a lap that had already restarted itself — and
-        // there are two ways to shorten it: a query's own duration, and a backward correction to a wall clock
-        // these frames never sync. The wall `now` above stays for the rate window and the stall rung, and
-        // videoWatchdogPrevQueryStartElapsedMs says exactly how a step reaches each of them.
-        long sincePreviousMs = queryEndElapsedMs - videoWatchdogPrevQueryStartElapsedMs;
-        videoWatchdogPrevQueryStartElapsedMs = queryStartElapsedMs;
-
-        int reportedMs = videoPlayer.getDuration();
-        // The file's own length, from the record this watchdog was armed for and nothing else. Reading the
-        // attempt would be wrong in both directions: a clip being watched may not have reached the wall yet,
-        // and a render-silent asset chosen while this clip is still playing replaces the attempt with an
-        // image record — which reads back as "no duration known" (-1) and lets a creeping position past the
-        // player's shortened 23,000 ms trigger a restart before the file's remaining 23,621 ms have played.
-        PanelDisplay watched = videoWatchdogRecord;
-        long fileMs = watched != null && watched.clip != null ? watched.clip.fileDurationMs : -1L;
-        // The seam decision, its thresholds and the measured position series that shaped them live in
-        // VideoLoopSeamRule — which is also the only place they can be tested.
-        VideoLoopSeamRule.Decision seam = VideoLoopSeamRule.evaluate(
-                position, previousPositionMs, sincePreviousMs, reportedMs, fileMs);
-
-        // Any movement at all re-arms the stall clock, so the 8 s threshold below can only ever be
-        // reached by a position that is exactly equal across polls. That is why the seam rule has to
-        // notice a tail that creeps or steps backwards: for those there is no backstop behind it.
-        if (position != previousPositionMs) {
-            videoWatchdogLastPosition = position;
-            videoWatchdogLastProgressMs = now;
-            videoWatchdogRecoverAttempted = false;
-        }
-
-        // The end of the cycle, announced here because nothing else announces it: this is the one line
-        // that says the app, not the player, decided to wrap the lap. The gap pair is spacing since the
-        // data source was set — read FrameGapWindow before interpreting it. On the first run that carried
-        // it, no interval anywhere exceeded 345 ms, and a lap whose position was bit-identical between
-        // polls still reported a 241 ms maximum: the counter sees buffers reaching a draw pass, not
-        // changes of picture.
-        if (seam.restarts()) {
-            // Read once and decode twice — two getter calls would be two samples of a word that surface
-            // destruction can clear in between. Print the sentinel as a word: `gap=-1/-1` in an operator's
-            // grep looks like a measurement, while -1 means "no record" — which is every TsPlayer lap and
-            // any clip under two frames. Matches the durable line's `maxFrameGap=none`.
-            long gapPair = videoPlayer.getGapSnapshot();
-            int lastGapMs = FrameGapWindow.latestOf(gapPair);
-            int maxGapMs = FrameGapWindow.maxOf(gapPair);
-            writeVideoRow("loop restart pos=" + position + " end=" + seam.boundaryMs
-                    + " (" + seam.reasonWord()
-                    + " player=" + reportedMs + " file=" + fileMs + ")"
-                    + " rate=" + describePlaybackRate()
-                    + " gap=" + (lastGapMs < 0 ? "none" : Integer.toString(lastGapMs))
-                    + "/" + (maxGapMs < 0 ? "none" : Integer.toString(maxGapMs)));
-            noteMediaManualLoopRestart();
-            try {
-                videoPlayer.seekTo(0);
-                videoPlayer.play();
-            } catch (Exception e) {
-                handleException(e);
-            }
-            videoWatchdogLastPosition = -1;
-            videoWatchdogLastProgressMs = now;
-            videoWatchdogRecoverAttempted = false;
+        // One reading, one clock, one name. The age arrives already subtracted, from the same monotonic
+        // stamp the spacing uses, because this value decides an outcome: off the wall clock a forward
+        // correction would spend the freeze rung on a clip that was painting fine — and then degrade it to a
+        // still, for the whole process — while a backward one would read negative and hide a freeze that was
+        // real. These frames run no time sync. It is also read once now rather than re-derived at each of
+        // the three lines below, which let one sentence disagree with the next about a stamp that had moved.
+        long frozenForMs = videoPlayer.getLastFrameAgeMs();
+        if (frozenForMs < 0L) {
+            // Nothing has painted since this data source was set. That is the paint deadline's case, with
+            // its own verdict and its own rung; this look exists only for a clip that was painting and
+            // stopped. An engine with no per-frame signal reports no record forever, and is skipped at arm.
             scheduleVideoWatchdogCheck();
             return;
         }
 
-        // Reached only by a reading that is exactly equal to the last one: anything else returned
-        // above, and anything the seam rule calls a tail was already restarted there.
-        if (position != previousPositionMs) {
-            scheduleVideoWatchdogCheck();
-            return;
-        }
-
-        if (now - videoWatchdogLastProgressMs < VIDEO_STALL_THRESHOLD_MS) {
+        if (frozenForMs < VIDEO_STALL_THRESHOLD_MS) {
+            // Frames are arriving. The next freeze is a new episode, so the once-per-episode latch clears
+            // here and nowhere else.
+            videoWatchdogRecoverAttempted = false;
             scheduleVideoWatchdogCheck();
             return;
         }
 
         if (!videoWatchdogRecoverAttempted) {
             videoWatchdogRecoverAttempted = true;
-            int duration = videoPlayer.getDuration();
-            int seekTarget = position;
-            if (duration > 0 && position >= duration - 1000) {
-                seekTarget = 0;
-            }
-            writeVideoRow("stall recover pos=" + position + " seek=" + seekTarget + " duration=" + duration
-                    + " rate=" + describePlaybackRate());
+            long gapPair = videoPlayer.getGapSnapshot();
+            writeVideoRow("frame freeze after " + frozenForMs + "ms (worst gap "
+                    + FrameGapWindow.maxOf(gapPair) + "ms) — one recovery seek");
             try {
-                videoPlayer.seekTo(seekTarget);
+                videoPlayer.seekTo(0);
                 videoPlayer.play();
             } catch (Exception e) {
                 handleException(e);
             }
-            videoWatchdogLastProgressMs = System.currentTimeMillis();
+            noteMediaManualLoopRestart();
             scheduleVideoWatchdogCheck();
             return;
         }
 
-        writeVideoRow("stall fallback pos=" + position + " duration=" + videoPlayer.getDuration());
+        writeVideoRow("frame freeze persists after " + frozenForMs
+                + "ms — degrading to its still, and telling no server about it");
+        // Stated <em>before</em> the descent, because this is the only moment that knows the fact: these bytes
+        // were on the panel a lap ago. The refusal set is what every tag door consults, and marking it here
+        // rather than at the rung the descent happens to run out on means a freeze cannot be reinterpreted as
+        // a never-painted clip by whichever door it reached (idempotent, so the FALLBACK branch below
+        // restating it is a no-op).
+        mediaManager.noteStillSubstituted(assetId);
         cancelVideoWatchdog();
+        noteDisplayFailure(assetId, "no composited frame within "
+                + frozenForMs / 1000L + "s stage=" + stage
+                + " on " + (file != null ? file.getName() : "?")
+                + " — it painted before, so this says nothing about the file");
         if (fallbackTsPlayerToMediaPlayer(assetId, file, activityReference, stage)) {
             return;
         }
         restoreImageViewAfterVideoFailure();
-        assetFallback(assetId, activityReference, true, file, stage);
-    }
-
-    /**
-     * Ratio of media time advanced to wall time across one window, x100.
-     *
-     * <p>This is the only signal that separates "smooth but slow" from "fine". Everything else in
-     * the playback path — {@code onError}, {@code onInfo}, the stall check two lines above — needs
-     * playback to <em>stop</em> to notice anything, and a decoder running at 0.6x never stops: it
-     * advances, just not as fast as the clock. Re-anchors whenever position jumps backwards, which
-     * is a native loop rather than a rate.
-     *
-     * @param position player position just read, in ms
-     * @param now      wall clock that reading was taken on, in ms
-     */
-    private void measurePlaybackRate(int position, long now) {
-        if (videoRateAnchorMs == 0L || position < videoRateAnchorPosition || now < videoRateAnchorMs) {
-            videoRateAnchorMs = now;
-            videoRateAnchorPosition = position;
-            return;
-        }
-        long elapsed = now - videoRateAnchorMs;
-        if (elapsed < VIDEO_RATE_WINDOW_MS) {
-            return;
-        }
-        int rateX100 = (int) Math.min(Integer.MAX_VALUE,
-                (position - videoRateAnchorPosition) * 100L / elapsed);
-        videoPlaybackRateX100 = rateX100;
-        // A single reading cannot tell a pipeline that is uniformly late from one that keeps up
-        // and hitches, and those want different fixes; the first measurements of the slow clip
-        // misled exactly because only the latest window was kept.
-        if (videoPlaybackRateSamples == 0 || rateX100 < videoPlaybackRateMinX100) {
-            videoPlaybackRateMinX100 = rateX100;
-        }
-        if (videoPlaybackRateSamples == 0 || rateX100 > videoPlaybackRateMaxX100) {
-            videoPlaybackRateMaxX100 = rateX100;
-        }
-        videoPlaybackRateSamples++;
-        videoRateAnchorMs = now;
-        videoRateAnchorPosition = position;
+        assetFallback(assetId, activityReference, true, file, stage, true);
     }
 
     /** Position of the player actually in use, or -1 when it cannot answer. */
@@ -3672,17 +3578,6 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         } catch (Exception e) {
             return -1;
         }
-    }
-
-    /**
-     * The rate clause of the seam and stall lines: the freshest window <em>and</em> the extremes
-     * retained for this attempt. Read {@link PlaybackRateReport} before treating the leading value as a
-     * statement about the lap — it is one ~5 s window that re-anchors on every backwards step, which is
-     * why the {@code min} beside it is the number that actually survives a read.
-     */
-    private String describePlaybackRate() {
-        return PlaybackRateReport.describe(videoPlaybackRateX100, videoPlaybackRateMinX100,
-                videoPlaybackRateMaxX100, videoPlaybackRateSamples);
     }
 
     // ------------------------------------------------------------------
@@ -4350,7 +4245,8 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             // noticed — printing it unguarded asserts a composited frame for exactly the failure the latch
             // exists to catch, in the report an operator quotes after a power-cycle.
             boolean paintSignal = !VideoEngineReport.TS_PLAYER.equals(shown.engine);
-            long lastFrameAtMs = paintSignal && compositing != null ? compositing.getLastFrameAtMs() : 0L;
+            long lastFrameAgeMs = paintSignal && compositing != null
+                    ? compositing.getLastFrameAgeMs() : VideoPlayerController.NO_FRAME;
             boolean painted = paintSignal && videoPaintProduced;
             // Worst frame spacing this engine recorded for the clip in hand. Read under exactly the same
             // discipline as the stamp above, on the same controller, so the two cannot describe different
@@ -4364,8 +4260,8 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
                 sb.append(" paintSignal=").append(paintSignal)
                         .append(" painted=").append(painted)
                         .append(" lastFrame=")
-                        .append(lastFrameAtMs == 0L ? "never"
-                                : ((now - lastFrameAtMs) / 1000L) + "s ago")
+                        .append(lastFrameAgeMs < 0L ? "never"
+                                : (lastFrameAgeMs / 1000L) + "s ago")
                         .append(" maxFrameGap=")
                         .append(maxFrameGapMs < 0 ? "none" : maxFrameGapMs + "ms");
             } else {
@@ -4547,18 +4443,6 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         return o;
     }
 
-    private String describeMediaInfo(int what, int extra) {
-        switch (what) {
-            case MediaPlayer.MEDIA_INFO_BUFFERING_START:
-                return "buffering start extra=" + extra;
-            case MediaPlayer.MEDIA_INFO_BUFFERING_END:
-                return "buffering end extra=" + extra;
-            case MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START:
-                return "rendering start extra=" + extra;
-            default:
-                return "what=" + what + " extra=" + extra;
-        }
-    }
 
     @Override
     public void displayVideo(File file, String assetId) {
@@ -4670,12 +4554,27 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
      * {@link #setPanelAttempt} as one value and is read from nowhere else.
      */
     private VideoRoutingDecision routingAllowsTsPlayer(File file) {
-        VideoHeaderProbe.Probe probe = VideoHeaderProbe.probe(file);
+        MediaAsset asset = mediaManager != null ? mediaManager.getCurrentAsset() : null;
+        // Ask first, open second. The acquisition path parsed this file's moov for the source gates and
+        // kept the result against this file's name, so the display path does not have to re-read it on the
+        // thread whose draw pass releases this clip's frames. Nothing cached (a local upload, an original
+        // that was never fetched, a clip whose bytes have since left the cache) falls back to the probe, so
+        // the answer can be cheaper but never different.
+        //
+        // Asked of the file rather than of the asset, deliberately: an original and the server's transcode
+        // of it share an asset key and describe different dimensions, rates and rotation, and this method
+        // decides the engine for whichever of those two is on the panel. Keying the cache by asset would
+        // have handed an _fb.mp4 the original's header — a stage-blind answer of exactly the kind
+        // PanelDisplay is built to make unstatable.
+        VideoHeaderProbe.Probe probe = mediaManager != null
+                ? mediaManager.cachedVideoProbe(file) : null;
+        if (probe == null) {
+            probe = VideoHeaderProbe.probe(file);
+        }
         int rotation = probe.rotationDeg;
         int width = probe.codedWidth;
         int height = probe.codedHeight;
         String codec = probe.codec;
-        MediaAsset asset = mediaManager != null ? mediaManager.getCurrentAsset() : null;
         if (asset != null) {
             if (width <= 0) {
                 width = asset.width;
@@ -4710,7 +4609,7 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         return new VideoRoutingDecision(allowTs, engineWord,
                 new PanelDisplay.ClipFacts(rotation, width, height, codec,
                         probe.stats.fpsMilli, probe.stats.avgFrameBytes, probe.stats.peakFrameBytes,
-                        probe.stats.bitRateBps, probe.stats.durationMs),
+                        probe.stats.bitRateBps, probe.stats.durationMs, probe.audioTrack),
                 // The measurement only. The compositor is appended when the sentence is rendered, from the
                 // record that carries it, so an engine handover later in the attempt cannot leave the board
                 // saying "-> TsPlayer" beside engine=MediaPlayer.
@@ -4964,14 +4863,6 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         // from the line above. Deriving now says what the surfaces show; the later revealVideoSurface()
         // replaces it with the incoming clip when there is one.
         reprovePanel();
-        // A new attempt is the only boundary that makes a fresh restart count meaningful — two clips' repeats
-        // in one number describe neither — so this is where the previous clip's window closes. Flushed here,
-        // before anything below can log about the new attempt, so a clip whose entire record was folded
-        // repeats still leaves its line behind instead of losing it to the handoff.
-        String foldedRenderer = videoInfoReport.startAttempt(file.getName());
-        if (!foldedRenderer.isEmpty()) {
-            debugInformationProvided(new DebugInformation(VideoInfoReport.FOLDED_KEY, foldedRenderer));
-        }
         controller.setListener(new VideoPlayerListener() {
             @Override
             public void onVideoPrepared() {
@@ -5003,21 +4894,19 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
                         controller.setFocusable(false);
                         controller.setVolume(0, 0);
                         controller.play();
-                        // Where the media clock stood now that the player can answer — the paint window's
-                        // baseline. It is stamped HERE rather than at arming for two reasons, and the second
-                        // is the one a reader will not guess: an unprepared API-19 MediaPlayer answers
-                        // getCurrentPosition() with {@code 0}, which is not "unknown" and not a measurement,
-                        // and RenderSilentVerdict's own guard takes it for one. So the value that used to be
-                        // written at arming described a player that had not been asked yet, while its comment
-                        // promised {@code -1}. And every synchronous player read on this thread is a
-                        // candidate for the block the 2026-12-02 stall snapshot caught here — over two
-                        // minutes in binder_thread_read — so this one is taken where the call is already
-                        // happening for the line below it. That the read no longer happens before prepared is
-                        // held by structure and comment, not by a test: no JVM test can drive this looper.
+                        // The paint window's baseline is the head of the file, and no call is needed to know
+                        // that: this is the start of an attempt, and a player that has just begun answering
+                        // has not advanced. Reading it here was the last synchronous player getter on this
+                        // thread's steady path — the same call the 2026-12-02 stall snapshot caught in
+                        // binder_thread_read for over two minutes — and RenderSilentVerdict only asks whether
+                        // the clock moved since the window opened, which a start-of-file baseline answers
+                        // exactly. #134's note about an unprepared player answering 0 still holds; what
+                        // changed is that the 0 is now stated rather than asked for.
                         if (videoPaintPositionAtArmMs < 0 && !videoPaintProduced && mine == videoPaintRecord) {
-                            videoPaintPositionAtArmMs = controller.getCurrentPosition();
+                            videoPaintPositionAtArmMs = 0;
                         }
-                        writeVideoRow("prepared duration=" + controller.getDuration()
+                        writeVideoRow("prepared duration="
+                                + (mine != null && mine.clip != null ? mine.clip.fileDurationMs : -1L)
                                 + " player=" + (controller == tsPlayerController
                                 ? "TsPlayer" : "MediaPlayer"));
                         startVideoWatchdog(assetId, file, activityReference, stage);
@@ -5037,9 +4926,10 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
                 if (!Objects.equals(assetId, activeVideoAssetId)) {
                     return;
                 }
-                int position = controller.getCurrentPosition();
-                int duration = controller.getDuration();
-                writeVideoRow("end pos=" + position + " duration=" + duration);
+                // No player reads here. This callback arrives on the loop boundary of a clip that has just
+                // ended, which is exactly when the pipeline is least able to answer, and the two numbers it
+                // printed were read off the same lock the renderer holds.
+                writeVideoRow("end of lap");
                 if (!brightnessManager.getShouldTheScreenBeOn()) {
                     return;
                 }
@@ -5053,9 +4943,6 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
                     noteMediaManualLoopRestart();
                 }
                 controller.play();
-                videoWatchdogLastPosition = -1;
-                videoWatchdogLastProgressMs = System.currentTimeMillis();
-                videoWatchdogRecoverAttempted = false;
             }
 
             @Override
@@ -5073,28 +4960,6 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
                 return false;
             }
 
-            @Override
-            public boolean onInfo(int what, int extra) {
-                if (!Objects.equals(assetId, activeVideoAssetId)) {
-                    return false;
-                }
-                if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START
-                        || what == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
-                    // An edge is an event, not a sample: it always earns its own line, and it closes the
-                    // window of repeats that preceded it.
-                    writeVideoRow(describeMediaInfo(what, extra));
-                } else if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
-                    // The position comes from the watchdog's own last reading and never from the player: this
-                    // callback fires ~40 times a minute on the thread that draws, and getCurrentPosition() is
-                    // a native call that a live stall snapshot (2026-12-02) caught blocking this very thread
-                    // for over two minutes. Held by structure and comment, not by a test.
-                    if (videoInfoReport.noteRenderingStart(android.os.SystemClock.elapsedRealtime(),
-                            System.currentTimeMillis(), videoWatchdogLastPosition)) {
-                        writeVideoRow(describeMediaInfo(what, extra));
-                    }
-                }
-                return false;
-            }
         });
         controller.setDurationHint(durationHintMs);
         // The rotation this attempt was routed with, read off the record just adopted rather than off a
@@ -5154,9 +5019,9 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         videoPaintActivityReference = activityReference;
         videoPaintStage = stage;
         videoPaintRecord = record;
-        videoPaintStartMs = System.currentTimeMillis();
+        videoPaintStartElapsedMs = android.os.SystemClock.elapsedRealtime();
         // An engine with no per-frame proof cannot fail this check, and must not be watched by it:
-        // getLastFrameAtMs() is a constant 0 there, so arming the poll would spend 12 seconds and then
+        // getLastFrameAgeMs() is NO_FRAME there forever, so arming the poll would spend 12 seconds and then
         // descend the ladder on every TsPlayer display. The photo was already stepped aside at
         // prepared, which is the whole of what this check can say about that engine.
         videoPaintProduced = !controller.supportsPaintSignal();
@@ -5227,7 +5092,7 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         handler.removeCallbacks(videoPaintRunnable);
         videoPaintRunnable = null;
         videoPaintAwaitingResume = !videoPaintProduced;
-        videoPaintPausedMs = System.currentTimeMillis();
+        videoPaintPausedElapsedMs = android.os.SystemClock.elapsedRealtime();
     }
 
     /** Puts an unpainted attempt back on the clock, with the parked time deducted from its budget. */
@@ -5239,7 +5104,10 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         if (videoPaintAssetId.isEmpty() || !videoPaintAssetId.equals(activeVideoAssetId)) {
             return;
         }
-        videoPaintStartMs += System.currentTimeMillis() - videoPaintPausedMs;
+        // The parked span is subtracted as a duration, so both ends must be on the clock the poll itself
+        // runs on: `Handler.postDelayed` counts down uptime, and until this line agreed with it the budget
+        // was rebased against one clock while the callbacks fired on another.
+        videoPaintStartElapsedMs += android.os.SystemClock.elapsedRealtime() - videoPaintPausedElapsedMs;
         // turnScreenOn restores only {@code lastVisibleView}, and an attempt that has not painted is
         // still holding the photo — so the surface would come back INVISIBLE, compose nothing, and the
         // deadline would spend itself on our own visibility bookkeeping rather than on the clip.
@@ -5283,14 +5151,16 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             pauseVideoPaintPoll();
             return;
         }
-        long frameAtMs = videoPlayer.getLastFrameAtMs();
-        if (frameAtMs > 0L) {
+        // A non-negative age is the question this branch asks — has any buffer reached the surface for this
+        // data source — and it is the same reading the freeze look compares against a threshold. NO_FRAME is
+        // the only negative, so this cannot be confused with "a frame arrived 0 ms ago".
+        long frameAgeMs = videoPlayer.getLastFrameAgeMs();
+        if (frameAgeMs >= 0L) {
             if (!videoPaintProduced) {
                 videoPaintProduced = true;
-                Log.i(TAG, "video: first frame after " + (System.currentTimeMillis() - videoPaintStartMs)
-                        + "ms asset=" + assetId);
-                writeVideoRow("painted after "
-                        + (System.currentTimeMillis() - videoPaintStartMs) + "ms");
+                long since = android.os.SystemClock.elapsedRealtime() - videoPaintStartElapsedMs;
+                Log.i(TAG, "video: first frame after " + since + "ms asset=" + assetId);
+                writeVideoRow("painted after " + since + "ms");
             }
             if (!videoPaintRevealed && !revealVideoSurface(videoPlayer.getView(), videoPaintRecord)) {
                 // Refused, which means another display owns the wall and this obligation is finished with.
@@ -5303,7 +5173,7 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             cancelVideoPaintWatchdog();
             return;
         }
-        long waitedMs = System.currentTimeMillis() - videoPaintStartMs;
+        long waitedMs = android.os.SystemClock.elapsedRealtime() - videoPaintStartElapsedMs;
         if (waitedMs < VIDEO_PAINT_TIMEOUT_MS) {
             scheduleVideoPaintCheck();
             return;
@@ -5318,10 +5188,18 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         final int positionNowMs = activePositionMs();
         final RenderSilentVerdict.Decision verdict = RenderSilentVerdict.decide(
                 stage == DisplayStage.FALLBACK, videoPaintPositionAtArmMs, positionNowMs);
+        // The two facts that make a silent position mean something, taken from the record this attempt
+        // adopted rather than from a fresh read: which media stack the ROM chose (a startup property,
+        // never re-read on a display path) and whether this file has audio to anchor a clock with. Without
+        // them this line is three different diagnoses wearing one number — see NoFrameEvidence.
+        PanelDisplay shown = videoPaintRecord;
+        int audioTrack = shown != null && shown.clip != null
+                ? shown.clip.audioTrack : VideoHeaderProbe.Probe.AUDIO_UNKNOWN;
         noteDisplayFailure(assetId, "no frame within " + VIDEO_PAINT_TIMEOUT_MS / 1000L
                 + "s stage=" + stage + " pos=" + positionNowMs
                 + " on " + (file != null ? file.getName() : "?")
-                + " — " + RenderSilentVerdict.explain(verdict, videoPaintPositionAtArmMs, positionNowMs));
+                + " — " + RenderSilentVerdict.explain(verdict, videoPaintPositionAtArmMs, positionNowMs)
+                + NoFrameEvidence.explain(mediaPlayerImpl, audioTrack, positionNowMs));
         cancelVideoPaintWatchdog();
         if (activityReference == null || activityReference.get() == null) {
             return;
@@ -5487,8 +5365,10 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             }
         }
 
-        // MediaManager only forwards progress events while a remote download is in
-        // flight (catalog fetches and local playback never reach this callback).
+        // Every byte read from a shared OkHttpClient arrives here — catalog pages, size probes, thumbnails
+        // and prefetch bodies included — so MediaManager has already decided that this event belongs to the
+        // one counted transfer the bar is describing. What is left to decide here is only what to do with it,
+        // against a count that can change between the read and this post (see applyDownloadBar).
         this.runOnUiThread(() -> applyDownloadBar(bytesRead, contentLength, done));
     }
 
@@ -5530,9 +5410,16 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         }
         switch (downloadBarAction(signal, permille, inFlight)) {
             case SHOW:
+                int fill = downloadBarFill(permille, downloadBarShownPermille);
                 progressIndicator.setMax(DOWNLOAD_BAR_MAX);
-                progressIndicator.setProgressCompat(permille, true);
                 progressIndicator.setVisibility(View.VISIBLE);
+                if (fill != downloadBarShownPermille) {
+                    // One animator per *change*, not per read. A 400 MB body arrives in tens of thousands of
+                    // reads and most of them move the fill by nothing at all — and this runs on the main
+                    // thread, which on a frame with one compositing plane is the thing that paints video.
+                    downloadBarShownPermille = fill;
+                    progressIndicator.setProgressCompat(fill, true);
+                }
                 break;
             case HIDE:
                 hideDownloadBar();
@@ -5582,6 +5469,13 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         if (signal == DownloadBarSignal.TRANSFER_PROGRESS) {
             return permille >= 0 ? DownloadBarAction.SHOW : DownloadBarAction.HIDE;
         }
+        // TRANSFER_FINISHED draws nothing, and that is not the gap it appears to be. The read that carries a
+        // body's last bytes is a <em>data</em> read, and ProgressResponseBody emits it with done == false and
+        // totalBytesRead == contentLength, so full is already reached by the row above (pinned by
+        // DownloadBarGeometryTest). The terminal -1 read carries the same totals: drawing it too would buy no
+        // new value and would add one hazard — with the fill clamped to its maximum, a small transfer's finish
+        // would pin the bar at 100% for the rest of a window in which a larger counted transfer is still
+        // streaming. An earlier revision of this cell mapped it to SHOW; that was the sticky-full.
         return DownloadBarAction.UNCHANGED;
     }
 
@@ -5609,6 +5503,23 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     private void hideDownloadBar() {
         progressIndicator.setProgressCompat(0, false);
         progressIndicator.setVisibility(View.INVISIBLE);
+        downloadBarShownPermille = -1;
+    }
+
+    /**
+     * What to draw for a progress event, given what is already on screen: never less, and no value at all
+     * for a transfer that declared no length.
+     *
+     * <p>One window, one high-water. The fill may stall at a value the current transfer has already passed
+     * (that is what a handoff between two counted transfers looks like, and it reads as patience rather
+     * than as a bug), but it cannot step down — a bar that goes backwards is indistinguishable from one
+     * tracking the wrong file, which is precisely what an operator reports as a broken indicator.
+     */
+    static int downloadBarFill(int permille, int shownPermille) {
+        if (permille < 0) {
+            return permille;
+        }
+        return Math.max(permille, shownPermille);
     }
 
     /**
@@ -6044,6 +5955,7 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         frameFacts.tsLibraryLoaded = tsLibraryLoaded;
         frameFacts.tsLoadError = tsLoadError;
         frameFacts.tsSilicon = tsSilicon;
+        frameFacts.playerImpl = mediaPlayerImpl;
         frameFacts.modelProfile = platform();
         frameFacts.tsModelAllows = tsModelAllows;
         frameFacts.tsGateAxis = tsGateAxis;
@@ -6051,10 +5963,6 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         frameFacts.panelShape = lastFrameShape == null ? null : lastFrameShape.toString();
         frameFacts.frameOrientation = lastFrameOrientation;
         frameFacts.tsFallbacks = tsFallbackCount;
-        frameFacts.playbackRateX100 = videoPlaybackRateX100;
-        frameFacts.playbackRateMinX100 = videoPlaybackRateMinX100;
-        frameFacts.playbackRateMaxX100 = videoPlaybackRateMaxX100;
-        frameFacts.playbackRateSamples = videoPlaybackRateSamples;
         frameFacts.debugBuild = BuildConfig.DEBUG;
         o.add("video", VideoStateJson.build(shown, frameFacts, new StatePlayerProbe(shown)));
 
@@ -6152,9 +6060,9 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         }
 
         @Override
-        public long lastFrameAtMs() {
+        public long lastFrameAgeMs() {
             VideoPlayerController active = videoPlayer;
-            return active == null ? 0L : active.getLastFrameAtMs();
+            return active == null ? VideoPlayerController.NO_FRAME : active.getLastFrameAgeMs();
         }
 
         @Override

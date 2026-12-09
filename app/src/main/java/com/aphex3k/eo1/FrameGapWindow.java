@@ -4,8 +4,8 @@ package com.aphex3k.eo1;
  * The longest interval between two successive composited video frames since the player was pointed at
  * its current source.
  *
- * <p>It exists because the app had exactly one per-frame datum — the wall clock of the last frame
- * ({@code TextureVideoView.getLastFrameAtMs()}) — and that answers only "when did something arrive",
+ * <p>It exists because the app had exactly one per-frame datum — the age of the last frame
+ * ({@code TextureVideoView.getLastFrameAgeMs()}) — and that answers only "when did something arrive",
  * read at the instant someone asks. A six-second interval in which nothing new reaches the screen and a
  * clip that simply stopped painting look identical through it unless the reader happens to poll inside
  * the interval, and the one poll that could have caught it (the paint watchdog) cancels itself on the
@@ -53,8 +53,12 @@ package com.aphex3k.eo1;
  * {@code SystemClock.elapsedRealtime()}, not the wall clock. These frames are power-cycled routinely
  * and run no time sync (gate 4 of {@code docs/TRUST.md}), so a correction can step the wall clock
  * forward by minutes between two smoothly presented frames, and a high-water mark would keep that
- * number for the rest of the source: an invented stutter that cannot be told from a real one. The
- * caller keeps a separate wall-clock stamp for {@code lastFrameAgeMs}, which genuinely wants the date.
+ * number for the rest of the source: an invented stutter that cannot be told from a real one. The caller
+ * takes that one monotonic reading per frame and uses it for both numbers, so the age
+ * ({@code lastFrameAgeMs}) cannot be judged against a clock the spacing was not — which is the same
+ * argument, one field over: the age is what a frozen-clip threshold is compared against, and a forward
+ * correction would trip it on a picture that was moving. Until this paragraph said otherwise the age was
+ * kept on the wall clock, and it wanted no date: every reader of it computes a duration.
  *
  * <p><b>Suspension.</b> A frame that never arrived because the app took the surface away is not a
  * stall the decoder caused, so {@link #suspendSampling()} must be called whenever the view stops being

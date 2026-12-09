@@ -66,6 +66,9 @@ public class DownloadBarVisibilityTest {
     /** A's end-of-body must not blank B, which is counted and streaming. */
     @Test
     public void aFinishedTransferCannotBlankOneStillRunning() {
+        // UNCHANGED, deliberately: the finish carries no new information (the last data read already said
+        // contentLength/contentLength), and with the fill clamped to a maximum, letting a small transfer's end
+        // draw 100% would pin the bar at full for the rest of a window a larger one is still filling.
         assertEquals(DownloadBarAction.UNCHANGED, MainActivity.downloadBarAction(
                 DownloadBarSignal.TRANSFER_FINISHED, 1000, true));
     }
@@ -156,5 +159,67 @@ public class DownloadBarVisibilityTest {
         assertTrue(MainActivity.downloadBytesCounted(DownloadBarSignal.TRANSFER_PROGRESS, true));
         assertEquals(DownloadBarAction.HIDE, MainActivity.downloadBarAction(
                 DownloadBarSignal.TRANSFER_PROGRESS, -1, true));
+    }
+
+    // --- the value, not just the action ----------------------------------------------------------
+
+    /**
+     * The table decides <em>whether</em> to draw; this decides <em>what</em>, and the rule is that a window
+     * fills forward only. The report this pins is "the bar animates backwards and forwards" from a frame
+     * whose download was never restarting at all: a retry inside one counted acquisition opens a second
+     * response body, and every body counts its bytes from zero — so attempt 2 of a 400 MB clip redraws the
+     * bar at 2% while the transfer it belongs to is 60% done. Attribution fixes which transfer speaks; only
+     * a carried high-water fixes a transfer that restarts itself.
+     */
+    @Test
+    public void aWindowFillsForwardOnlyAndNeverLessThanTheLastEventSaid() {
+        assertEquals(20, MainActivity.downloadBarFill(20, -1));
+        assertEquals(620, MainActivity.downloadBarFill(620, 20));
+        assertEquals("a retried body restarts at 20 of its own count; the bar does not",
+                620, MainActivity.downloadBarFill(20, 620));
+        assertEquals("a full transfer stays full, it does not exceed its own window",
+                1000, MainActivity.downloadBarFill(1000, 999));
+        assertEquals("and if a caller ever hands it no denominator, it hands back no value rather than "
+                + "inventing the previous one", -1, MainActivity.downloadBarFill(-1, 620));
+    }
+
+    /**
+     * "It never fills to 100%" was the other half of the report, and the cause was never the terminal row: the
+     * read that carries a body's last bytes is an ordinary data read, so full is drawn by the same cell as
+     * every other fraction. What kept the bar low was the mixing of transfers (attribution's job) and a retry
+     * re-zeroing one transfer's own counter (the clamp's job). This pins the arithmetic so a future edit
+     * cannot rediscover the "fix" of drawing {@code done} — and checks the clamp stops at full rather than
+     * above it.
+     */
+    @Test
+    public void fullIsReachedByDataAndTheClampStopsThere() {
+        long length = 400L * 1024 * 1024;
+        assertEquals("the last data read is the one that says 100%",
+                1000, MainActivity.downloadBarPermille(length, length));
+        assertEquals(DownloadBarAction.SHOW, MainActivity.downloadBarAction(
+                DownloadBarSignal.TRANSFER_PROGRESS, 1000, true));
+        assertEquals("the terminal -1 read repeats those totals and changes nothing",
+                DownloadBarAction.UNCHANGED, MainActivity.downloadBarAction(
+                        DownloadBarSignal.TRANSFER_FINISHED, 1000, true));
+        assertEquals(1000, MainActivity.downloadBarFill(1000, 994));
+        assertEquals("and a fill cannot exceed the window it belongs to",
+                1000, MainActivity.downloadBarFill(1000, 1000));
+    }
+
+    /**
+     * Reset is the other half of a monotone rule: without it, a bar would open at the last big file's 90%
+     * for a thumbnail. {@link MainActivity}'s only reset is the hide, so an event sequence that ends in a
+     * hide starts clean and one that never hides cannot go backwards.
+     */
+    @Test
+    public void theHighWaterEndsWithTheWindowThatOpenedIt() {
+        int shown = -1;
+        shown = MainActivity.downloadBarFill(900, shown);
+        assertEquals(900, shown);
+        assertEquals(DownloadBarAction.HIDE, MainActivity.downloadBarAction(
+                DownloadBarSignal.CYCLE_CLOSED, 0, false));
+        shown = -1;                                       // hideDownloadBar()'s reset
+        assertEquals("the next transfer starts from nothing, not from the last one's 90%",
+                5, MainActivity.downloadBarFill(5, shown));
     }
 }

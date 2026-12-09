@@ -121,8 +121,23 @@ public class VideoHeaderProbeTest {
     private static byte[] trak(byte[] tkhd, String fourCc, int width, int height) {
         byte[] stbl = box("stbl", stsdEntry(fourCc, width, height));
         byte[] minf = box("minf", stbl);
-        byte[] mdia = box("mdia", minf);
+        byte[] mdia = box("mdia", hdlr(fourCc), minf);
         return box("trak", tkhd, mdia);
+    }
+
+    /** A track's handler, derived the way a muxer derives it from what the track carries. */
+    private static byte[] hdlr(String sampleEntryFourCc) {
+        return box("hdlr", u32(0), u32(0), u32("mp4a".equals(sampleEntryFourCc) ? fourcc("soun")
+                : fourcc("vide")), u32(0), u32(0), u32(0));
+    }
+
+    /** A fourcc as the big-endian int the probe compares it against. */
+    private static int fourcc(String fourCc) {
+        int v = 0;
+        for (int i = 0; i < 4; i++) {
+            v = (v << 8) | (fourCc.charAt(i) & 0xFF);
+        }
+        return v;
     }
 
     private static byte[] rotBox(int degrees) {
@@ -152,8 +167,50 @@ public class VideoHeaderProbeTest {
     private static byte[] trakWithStats(byte[] tkhd, String fourCc, int width, int height,
                                         int timescale, int duration, byte[] stsz) {
         return box("trak", tkhd,
-                box("mdia", mdhd(timescale, duration), box("minf", box("stbl",
+                box("mdia", mdhd(timescale, duration), hdlr(fourCc), box("minf", box("stbl",
                         stsdEntry(fourCc, width, height), stsz))));
+    }
+
+    // --- track kinds ----------------------------------------------------------------
+
+    /**
+     * The fact a silent {@code pos=0} is read against: a QuickTime file with the sound trak first is an
+     * audio-bearing clip, and one video-only trak is not. On the player a file gets by default in 4.4 a
+     * silent position means "no video sample decoded" whichever of these it is, while on the other it means
+     * "the clock never anchored" only when there was audio to anchor with — so the two must not collapse.
+     */
+    @Test
+    public void aSoundTrackAnywhereInMovalIsReportedAsAudio() throws Exception {
+        VideoHeaderProbe.Probe soundFirst = VideoHeaderProbe.probe(writeFile("sound-first.mov",
+                box("moov",
+                        trak(tkhdV0(1, 0, 0, 1), "mp4a", 0, 0),
+                        trak(tkhdV0(1, 0, 0, 1), "avc1", 1280, 720))));
+        assertEquals(VideoHeaderProbe.Probe.HAS_AUDIO, soundFirst.audioTrack);
+
+        VideoHeaderProbe.Probe soundLast = VideoHeaderProbe.probe(writeFile("sound-last.mov",
+                box("moov",
+                        trak(tkhdV0(1, 0, 0, 1), "avc1", 1280, 720),
+                        trak(tkhdV0(1, 0, 0, 1), "mp4a", 0, 0))));
+        assertEquals("the walk cannot stop at the video trak it was looking for",
+                VideoHeaderProbe.Probe.HAS_AUDIO, soundLast.audioTrack);
+
+        VideoHeaderProbe.Probe silent = VideoHeaderProbe.probe(writeFile("silent.mov",
+                box("moov", trak(tkhdV0(1, 0, 0, 1), "avc1", 1280, 720))));
+        assertEquals(VideoHeaderProbe.Probe.NO_AUDIO, silent.audioTrack);
+    }
+
+    /**
+     * A file with no {@code hdlr} at all must read as unknown, not as video-only: the difference is the
+     * difference between "this clip has no audio" and "this app could not tell", and the second is the one
+     * a report has to keep saying.
+     */
+    @Test
+    public void aMoviWithoutHandlersLeavesTheTrackKindUnknown() throws Exception {
+        byte[] moov = box("moov", box("trak", tkhdV0(1, 0, 0, 1),
+                box("mdia", box("minf", box("stbl", stsdEntry("avc1", 1280, 720))))));
+        VideoHeaderProbe.Probe p = VideoHeaderProbe.probe(writeFile("no-hdlr.mp4", moov));
+        assertEquals("avc1", p.codec);
+        assertEquals(VideoHeaderProbe.Probe.AUDIO_UNKNOWN, p.audioTrack);
     }
 
     private File writeFile(String name, byte[] data) throws Exception {

@@ -50,10 +50,8 @@ public final class VideoStateJson {
         public String panelShape;
         public String frameOrientation;
         public int tsFallbacks;
-        public int playbackRateX100 = -1;
-        public int playbackRateMinX100 = -1;
-        public int playbackRateMaxX100 = -1;
-        public int playbackRateSamples;
+        /** Which media stack the ROM chose — a frame fact, captured once at startup. */
+        public String playerImpl = MediaRuntime.PLAYER_UNKNOWN;
         public boolean debugBuild;
     }
 
@@ -79,7 +77,13 @@ public final class VideoStateJson {
 
         boolean painted();
 
-        long lastFrameAtMs();
+        /**
+         * Milliseconds since the last composited frame, or {@link VideoPlayerController#NO_FRAME} when this
+         * engine cannot see frames or none has arrived for the data source in hand. An age rather than a
+         * stamp so that this builder cannot choose a clock to subtract from — see
+         * {@link VideoPlayerController#getLastFrameAgeMs()}.
+         */
+        long lastFrameAgeMs();
 
         /**
          * Spacing of the two most recent composited frames and the worst since this source was set, in the
@@ -190,6 +194,10 @@ public final class VideoStateJson {
         // The number the aspect rule decided against, whatever is on the panel. An "unmeasured" here is
         // the only thing that separates a working rule from a dark one.
         video.addProperty("panelShape", frame.panelShape == null ? "unmeasured" : frame.panelShape);
+        // Which media stack the ROM plays through: a property of the machine, read once at startup, and
+        // emitted whether or not a clip is up — it is one of the two inputs that decide what a silent
+        // position means (NoFrameEvidence), and a report has to be readable after the player is gone.
+        video.addProperty("playerImpl", frame.playerImpl);
 
         if (!onScreen) {
             // Nothing below this line may be emitted, because every field beneath it is a measurement of
@@ -220,6 +228,9 @@ public final class VideoStateJson {
         if (clip.codec != null) {
             video.addProperty("codec", clip.codec);
         }
+        // "yes" / "none" / "unread", never a bare 0-or-1: whether the file carries a sound track is the
+        // other half of that same discrimination, and unknown is not the same claim as none.
+        video.addProperty("audioTrack", NoFrameEvidence.describeAudio(clip.audioTrack));
         addMeasured(video, "fpsMilli", clip.fpsMilli);
         addMeasured(video, "avgFrameBytes", clip.avgFrameBytes);
         addMeasured(video, "peakFrameBytes", clip.peakFrameBytes);
@@ -254,8 +265,10 @@ public final class VideoStateJson {
         int maxFrameGapMs = FrameGapWindow.NO_GAP;
         if (paintSignal) {
             painted = probe.painted();
-            long lastFrameAtMs = probe.lastFrameAtMs();
-            lastFrameAgeMs = lastFrameAtMs > 0L ? (System.currentTimeMillis() - lastFrameAtMs) : -1L;
+            // Already an age, already on the uptime clock — the two properties a reader judges this number by,
+            // and neither of them this builder's to decide. Subtracting the wall clock from a stamp used to
+            // make a corrected clock look like a frame that had stopped painting.
+            lastFrameAgeMs = probe.lastFrameAgeMs();
             // One load, two decodes. Two getter calls would be two samples of a value that a surface reset
             // can clear between them, and nothing downstream could tell: the reset changes neither the panel
             // record nor which controller is compositing, so the ownership re-check below accepts the pair.
@@ -307,10 +320,6 @@ public final class VideoStateJson {
         // field around it looked normal; the minimum was already in the sampler's memory and reached no
         // surface. Still clip-scoped, and still only for a video: these are one player's timeline over one
         // attempt, so printing them beside `showing: image` would quote a video's rate as the frame's.
-        video.addProperty("playbackRateX100", frame.playbackRateX100);
-        video.addProperty("playbackRateMinX100", frame.playbackRateMinX100);
-        video.addProperty("playbackRateMaxX100", frame.playbackRateMaxX100);
-        video.addProperty("playbackRateSamples", frame.playbackRateSamples);
 
         addDebugFrameFields(video, frame);
 
@@ -349,12 +358,12 @@ public final class VideoStateJson {
     /**
      * Debug-only facts about the frame itself, true whatever the panel holds.
      *
-     * <p>{@code playbackRate*} deliberately is not here, and is not gated either: they are emitted on
-     * every build, but only from the clip path. Those fields are derived from one player's position over
-     * one attempt and reset when the attempt resets, which makes them a measurement of a display rather
-     * than a capability of the machine — emitted from here they would appear beside {@code showing: image}
-     * for a clip whose timeline advanced while its photograph stayed visible. {@code tsFallbacks} does
-     * belong: it counts engine handovers this process has made, in total.
+     * <p>{@code tsFallbacks} belongs here because it counts engine handovers this process has made, in
+     * total — a frame fact. The media-clock ratio series ({@code playbackRate*}) that used to be discussed
+     * in this paragraph is gone with its sampler: it was derived from a per-poll {@code getCurrentPosition()}
+     * on the UI thread, and that call is what this file's playback notes now identify as a stall source on a
+     * one-plane board. Liveness on the platform engine is {@code painted} and {@code frameGapMs}, both of
+     * which come from the compositor callback rather than from a player query.
      */
     private static void addDebugFrameFields(JsonObject video, Frame frame) {
         if (!frame.debugBuild) {

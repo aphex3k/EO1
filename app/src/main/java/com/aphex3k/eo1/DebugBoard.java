@@ -69,12 +69,6 @@ public final class DebugBoard {
             // spelled as a literal for the same reason as above. Frame-scoped because the samples it
             // summarised were taken over an interval that crossed assets, not under the one now on the wall.
             "brightness samples folded",
-            // The same row for the other producer that flooded this file: the renderer's repeated
-            // first-frame signals, counted instead of written — VideoInfoReport.FOLDED_KEY, spelled as a
-            // literal for the same reason. Frame-scoped for the same reason too: the window it summarises
-            // closes when the attempt ends, and a video-scoped row would be filtered out as not-about-the-
-            // panel at the one moment it is written. The clip it describes is named inside the text.
-            "video renderer restarts",
             // Network, broker, the frame's own watchdog, and the last physical key it handled. Input
             // state has nothing to do with an asset, and losing this row made a working frame look dead.
             "connection status", "mqtt", "watchdog", "vendorUpdater", "key",

@@ -89,10 +89,13 @@ public class TsPlayerController implements VideoPlayerController {
      * its reported position falls back to wall-clock elapsed time when the native clock is unusable
      * (TsVideoView), so anything measured against it would be measuring a timer rather than a decoder.
      *
-     * <p>The frame-gap answers are {@code NO_GAP} for the same reason rather than a guess: "this
-     * engine cannot see its own spacing" and "this engine's spacing has always been fine" must not
-     * become the same reported number, and TsPlayer clips loop natively, so there is no platform-player
-     * end-of-file tail whose spacing would need measuring in the first place.
+     * <p>The frame-gap answers are {@code NO_GAP}, and the frame age {@code NO_FRAME}, for the same reason
+     * rather than a guess: "this engine cannot see its own spacing" and "this engine's spacing has always
+     * been fine" must not become the same reported number, and TsPlayer clips loop natively, so there is no
+     * platform-player end-of-file tail whose spacing would need measuring in the first place. The age needed
+     * its own sentinel when it stopped being a timestamp: as a stamp, 0 meant "no frame ever" and every
+     * guard tested for it; as an age, 0 means "a frame arrived this instant", so the engine that cannot see
+     * a frame at all could not keep answering 0.
      */
     @Override
     public boolean supportsPaintSignal() {
@@ -100,8 +103,8 @@ public class TsPlayerController implements VideoPlayerController {
     }
 
     @Override
-    public long getLastFrameAtMs() {
-        return 0L;
+    public long getLastFrameAgeMs() {
+        return NO_FRAME;
     }
 
     /**

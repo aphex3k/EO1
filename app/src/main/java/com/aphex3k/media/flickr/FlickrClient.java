@@ -131,7 +131,7 @@ public class FlickrClient {
     private final Service service;
 
     public FlickrClient(String apiKey) {
-        this(apiKey, REST_ORIGIN);
+        this(apiKey, REST_ORIGIN, null);
     }
 
     /**
@@ -139,8 +139,24 @@ public class FlickrClient {
      *        tests. No {@code Context} reaches here, matching how every backend builds its client.
      */
     public FlickrClient(String apiKey, String origin) {
+        this(apiKey, origin, null);
+    }
+
+    /**
+     * The origin alone, with no progress listener — a client built this way downloads invisibly: it raises
+     * no bytes to the indicator, and {@code MediaManager} still counts the transfer, which is a window that
+     * nothing can fill. Pass the manager, which is what {@code FlickrMediaBackend} does in production.
+     */
+    public FlickrClient(String apiKey, String origin,
+                        @Nullable ApiServiceGenerator.ProgressListener progressListener) {
         this.apiKey = apiKey;
-        this.service = ApiServiceGenerator.createService(Service.class, origin, null, null);
+        // One client serves api.flickr.com (the REST listings) and live.staticflickr.com (the bytes, via
+        // @Url), and the interceptor is bound per client — so JSON bodies arrive here too. That is correct,
+        // not a leak: MediaManager.clientProgressUpdates forwards only the bytes of the transfer that owns
+        // the bar, and openBytes hands back a lazy stream drained inside that window, so a listing read
+        // during a download describes nothing.
+        this.service = ApiServiceGenerator.createService(Service.class, origin, null,
+                progressListener);
     }
 
     /**

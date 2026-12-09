@@ -43,7 +43,8 @@ public final class PanelDisplay {
     public static final class ClipFacts {
         /** A record for a clip whose header was never read: every field unknown, none of them zero. */
         public static final ClipFacts UNKNOWN =
-                new ClipFacts(-1, -1, -1, null, -1, -1L, -1L, -1L, -1L);
+                new ClipFacts(-1, -1, -1, null, -1, -1L, -1L, -1L, -1L,
+                        VideoHeaderProbe.Probe.AUDIO_UNKNOWN);
 
         /** Display-matrix rotation in degrees, or -1 when the header had no matrix. */
         public final int rotationDeg;
@@ -59,10 +60,24 @@ public final class PanelDisplay {
         public final long bitRateBps;
         /** The clip's real length from its own {@code mdhd}, not the player's shorter answer. */
         public final long fileDurationMs;
+        /**
+         * Whether the file carries a sound track: {@link VideoHeaderProbe.Probe#HAS_AUDIO},
+         * {@link VideoHeaderProbe.Probe#NO_AUDIO} or {@link VideoHeaderProbe.Probe#AUDIO_UNKNOWN}.
+         * Part of the record rather than a live read because the one failure it discriminates
+         * ({@link NoFrameEvidence}) has to be described after the player may already be gone.
+         */
+        public final int audioTrack;
 
         public ClipFacts(int rotationDeg, int codedWidth, int codedHeight, String codec,
                          int fpsMilli, long avgFrameBytes, long peakFrameBytes, long bitRateBps,
                          long fileDurationMs) {
+            this(rotationDeg, codedWidth, codedHeight, codec, fpsMilli, avgFrameBytes, peakFrameBytes,
+                    bitRateBps, fileDurationMs, VideoHeaderProbe.Probe.AUDIO_UNKNOWN);
+        }
+
+        public ClipFacts(int rotationDeg, int codedWidth, int codedHeight, String codec,
+                         int fpsMilli, long avgFrameBytes, long peakFrameBytes, long bitRateBps,
+                         long fileDurationMs, int audioTrack) {
             this.rotationDeg = rotationDeg;
             this.codedWidth = codedWidth;
             this.codedHeight = codedHeight;
@@ -72,6 +87,7 @@ public final class PanelDisplay {
             this.peakFrameBytes = peakFrameBytes;
             this.bitRateBps = bitRateBps;
             this.fileDurationMs = fileDurationMs;
+            this.audioTrack = audioTrack;
         }
     }
 
