@@ -34,9 +34,10 @@ import java.util.Map;
  * mostly request count. Each asset is read from the {@link AssetManager} at most once per {@code
  * WebAssets} instance into a {@code byte[]}, and both the read and the hit travel through the one
  * instance monitor in {@link #load} — deliberately not a lock-free read of a {@code volatile} field,
- * which is the shape {@link #get} explains — and served with an {@code ETag} derived
- * from the build's own provenance plus {@code Cache-Control: no-cache} — so a repeat visit costs three
- * {@code 304}s with no body, and a new APK changes the tag rather than serving a stale shell forever.
+ * which is the shape {@link #get} explains — and served with an {@code ETag} that carries the build
+ * <em>and</em> a digest of the bytes plus {@code Cache-Control: no-cache} — so a repeat visit costs
+ * three {@code 304}s with no body, and a new APK, or one new byte of the page, changes the tag rather
+ * than serving a stale shell forever. See {@link #etagFor} for why the build alone was not enough.
  * URL versioning is deliberately absent: the revalidation already transfers nothing, and a versioned URL
  * would have to be written into the static HTML by someone.
  */
@@ -62,6 +63,12 @@ public final class WebAssets {
      * three entries and nothing replaces or removes one, so it needs no eviction and no snapshot.
      */
     private final Map<String, byte[]> cache = new HashMap<String, byte[]>();
+
+    /**
+     * Path → that path's current {@code ETag}, filled alongside {@link #cache} under the same monitor.
+     * Separate from the bytes only because a validator is derived from them, not stored in them.
+     */
+    private final Map<String, String> tags = new HashMap<String, String>();
 
     public WebAssets(AssetManager assets) {
         this.assets = assets;
@@ -207,7 +214,55 @@ public final class WebAssets {
             throw new IOException("asset " + assetPath + " is empty");
         }
         cache.put(assetPath, bytes);
+        tags.put(assetPath, buildAssetTag(bytes));
         return bytes;
+    }
+
+    /**
+     * The validator for one asset's bytes, computed once with them.
+     *
+     * <p>The tag carries the build <em>and</em> a digest of the content, because the build alone is not
+     * enough and that was demonstrated on hardware, not in review: the page is served with
+     * {@code Cache-Control: no-cache}, so a browser revalidates with the tag it holds, and a tag derived
+     * only from {@code versionCode-gitSha} is <b>identical</b> between two builds of the same commit —
+     * which is every development build, since a working tree is dirty. The frame answered
+     * {@code 304 Not Modified} to a script it had just changed, the browser kept the old one, and the
+     * page on screen silently kept rendering code that was no longer in the APK. A released build cannot
+     * hit that (a release is clean, and its commit changes), but a developer iterating on the page
+     * could never see their own edit without a hard reload, and a stale control page is precisely the
+     * failure mode this file exists to prevent.
+     */
+    public String etagFor(String assetPath) throws IOException {
+        load(assetPath);
+        String tag;
+        synchronized (this) {
+            tag = tags.get(assetPath);
+        }
+        return tag != null ? tag : entityTag();
+    }
+
+    /** The build stamp plus enough of a SHA-1 to tell two builds of one commit apart. */
+    static String buildAssetTag(byte[] bytes) {
+        String hex;
+        try {
+            hex = toHex(java.security.MessageDigest.getInstance("SHA-1").digest(bytes));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            // SHA-1 is required to exist on every Android; if it somehow does not, fall back to the
+            // build tag rather than fail to serve the page at all.
+            return entityTag();
+        }
+        return "\"" + BuildConfig.VERSION_CODE + "-" + BuildFacts.gitSha()
+                + ("true".equals(BuildFacts.gitDirty()) ? "-dirty" : "")
+                + "-" + hex.substring(0, 10) + "\"";
+    }
+
+    private static String toHex(byte[] b) {
+        StringBuilder sb = new StringBuilder(b.length * 2);
+        for (int i = 0; i < b.length; i++) {
+            sb.append(Character.forDigit((b[i] >> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b[i] & 0xF, 16));
+        }
+        return sb.toString();
     }
 
 }

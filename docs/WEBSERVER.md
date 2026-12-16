@@ -162,15 +162,21 @@ syntax-checked as a release gate.
   plain-text reason naming the asset and the JSON routes that still work — a control plane that goes
   blank without saying why is worse than one that says so, and `/state`, `/files`, `/log/file`,
   `/crash.json` and `/reports.json` never depended on the page.
-- **The validator is the build.** `ETag` is `<versionCode>-<gitSha>[-dirty]` (`WebAssets.entityTag()`,
-  from `BuildConfig` and `BuildFacts`, the same provenance `/state` and the About tab print) with
-  `Cache-Control: no-cache`, so every load revalidates and a repeat visit transfers no body. `gitDirty`
-  is in the tag because a hand-built working tree must not be cacheable as though it were the commit it
-  names. There is deliberately **no versioned URL**: revalidation already costs an empty `304`, and a
-  version would have to be written into the static HTML by someone — which is the drift this avoids.
-  `notModified` treats `*` as a match and anything it cannot understand (a list, a `W/` prefix) as no
-  match, which is the always-safe direction: the worst case is transferring an asset the browser
-  already had.
+- **The validator is the build *and* the bytes.** `ETag` is
+  `<versionCode>-<gitSha>[-dirty]-<first10HexOfSHA1(bytes)>` (`WebAssets.etagFor`), with
+  `Cache-Control: no-cache`, so every load revalidates and a repeat visit transfers no body. The content
+  digest is not decoration — it was found on hardware, not in review. With `no-cache` a browser
+  revalidates using the tag it already holds, and a tag built only from `versionCode-gitSha` is
+  **identical between two builds of one commit**, which is every development build: a working tree is
+  dirty. The frame answered `304 Not Modified` to a script it had just changed, the browser kept the old
+  one, and the page on screen silently ran code that was no longer in the APK. A released build cannot
+  hit that (a release is clean and its commit moves), so the failure was reserved for exactly the person
+  iterating on the page. `gitDirty` stays in the tag for the reason it always had: a hand-built tree must
+  not be cacheable as though it were the commit it names. There is deliberately **no versioned URL**:
+  revalidation already costs an empty `304`, and a version would have to be written into the static HTML
+  by someone — which is the drift that avoids. `notModified` treats `*` as a match and anything it cannot
+  understand (a list, a `W/` prefix) as no match, which is the always-safe direction: the worst case is
+  transferring an asset the browser already had.
 - **The path map is an allowlist, and that is a security choice.** `WebAssets.assetPathFor` compares
   the request path against a fixed set of strings and answers `null` for everything else, so there is no
   string to escape *into* a path and traversal is not something this code survives — it is something it

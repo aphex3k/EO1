@@ -163,6 +163,26 @@ function fact(dl, label, value, tone) {
   dl.appendChild(row);
 }
 
+/**
+ * Builds one fact card, and isolates it.
+ *
+ * This exists because of a failure seen on real hardware: a formatting helper was called with -1 in
+ * its `digits` argument, `toFixed(-1)` threw halfway through the Info tab, and every card below the
+ * first rendered as an empty box — while `node --check` passed, the JVM suite passed, and nothing in
+ * review of that row looked wrong. One bad row must cost one card, not the whole tab, and a broken
+ * card has to say so rather than look like a frame with nothing to report.
+ */
+function fillCard(id, build) {
+  var node = $(id);
+  if (!node) { return; }
+  clear(node);
+  try {
+    build(node);
+  } catch (e) {
+    node.appendChild(el('div', 'bad', 'this card failed to render: ' + (e && e.message ? e.message : e)));
+  }
+}
+
 var toastTimer = 0;
 function toast(msg, kind) {
   var t = $('toast');
@@ -393,8 +413,7 @@ function renderInfo() {
 
   renderNotices(upd, wd, media, hold, screen);
 
-  var p = $('panelFacts');
-  clear(p);
+  fillCard('panelFacts', function (p) {
   fact(p, 'On the wall', str(screen.type) || 'none');
   fact(p, 'Since', fmtAge(sinceOrNull(screen.sinceMs)));
   if (attempt) {
@@ -409,17 +428,24 @@ function renderInfo() {
   fact(p, 'Panel shape', str(video.panelShape), str(video.panelShape) === 'unmeasured' ? 'warn' : null);
   fact(p, 'Screen', fmtBool(media.screenOn, 'on', 'off'));
   fact(p, 'Backlight', (br.floor !== undefined ? fmtFloat(br.floor, 2) : '?')
-      + ' (step ' + num(br.step, -1) + ', applied ' + fmtFloat(br.applied, -1) + ')');
+      + ' (step ' + num(br.step, -1) + ', applied ' + fmtFloat(br.applied, 2) + ')');
+  // Only a fault when the panel is supposed to be lit. During quiet hours an unheld window is the
+  // correct state, and red on a frame that is dark on purpose reads as a fault that is not there.
   fact(p, 'Display hold', flagLine(hold),
-      hold.keepScreenOn === false ? 'bad' : null);
-  fact(p, 'Remaining this pass', num(media.rotationAssets, 0) + ' assets',
-      num(media.rotationAssets, 0) === 0 ? 'warn' : null);
+      (hold.keepScreenOn === false && bool(media.screenOn)) ? 'bad' : null);
+  // Deliberately not coloured: this is what the rotation has NOT reached yet in this pass, not the
+  // size of the library, so a healthy frame reads 0 at the end of every cycle. docs/WEBSERVER.md
+  // says the key cannot tell an empty library from a frame mid-cycle, and warn-colouring it said so.
+  fact(p, 'Remaining this pass', num(media.rotationAssets, 0) + ' assets (not library size)');
+  // Warn only while the panel is supposed to be lit. During quiet hours nothing is proven on the wall
+  // and that age climbing is the schedule, not a stall — the same mistake as colouring an unheld
+  // display hold red on a frame that is dark on purpose.
   fact(p, 'Proven on panel', fmtAge(ageSince(media.lastDisplayProvenAtMs)),
-      'warn');
+      bool(media.screenOn) ? 'warn' : null);
   fact(p, 'Last rotation tick', fmtAge(ageSince(media.lastRotationTickAtMs)));
+  });
 
-  var h = $('healthFacts');
-  clear(h);
+  fillCard('healthFacts', function (h) {
   fact(h, 'Wedge age', fmtAge(wd.staleMs) + ' of ' + fmtAge(wd.staleLimitMs));
   fact(h, 'Ladder rung', num(wd.level, 0) + (str(wd.lastAction) ? ' · last: '
       + str(wd.lastAction) + ' ' + fmtAge(ageSince(wd.lastActionAtMs)) : ''));
@@ -440,9 +466,9 @@ function renderInfo() {
       (num(upd.queueDepth, 0) > 0 && upd.workerRunning === false) ? 'bad' : null);
   fact(h, 'Install path', str(upd.installMode),
       str(upd.installMode) === 'defer-to-human' ? 'warn' : null);
+  });
 
-  var d = $('deviceFacts');
-  clear(d);
+  fillCard('deviceFacts', function (d) {
   fact(d, 'Build', str(app.version) + ' (' + str(app.variant) + ')'
       + ' · ' + str(app.gitSha) + (app.gitDirty ? '-dirty' : ''));
   fact(d, 'Built', str(app.buildDate));
@@ -462,9 +488,9 @@ function renderInfo() {
       + (font.appliedPxPerSp !== undefined && Math.abs(font.appliedPxPerSp - num(font.pxPerSp, 0)) > 1e-3
           ? ', applied ' + fmtFloat(font.appliedPxPerSp, 0) : '') + ')');
   fact(d, 'Web server', 'port ' + num(app.webPort, -1));
+  });
 
-  var n = $('netFacts');
-  clear(n);
+  fillCard('netFacts', function (n) {
   fact(n, 'Network', fmtBool(net.available, 'up', 'down'), net.available ? 'ok' : 'bad');
   fact(n, 'Wi-Fi', [str(wifi.ssid), str(wifi.ip), str(wifi.linkSpeed ? wifi.linkSpeed + ' Mbit' : '')]
       .filter(function (x) { return x; }).join(' · '));
@@ -478,9 +504,9 @@ function renderInfo() {
   fact(n, 'Panel', num(disp.widthPx, 0) + 'x' + num(disp.heightPx, 0)
       + ' @ ' + num(disp.densityDpi, 0) + ' dpi');
   fact(n, 'Uptime', str(tel.uptime && tel.uptime.uptime));
+  });
 
-  var m = $('mqttFacts');
-  clear(m);
+  fillCard('mqttFacts', function (m) {
   var mq = s.mqtt || {};
   fact(m, 'Configured', fmtBool(mq.configured));
   fact(m, 'Connected', fmtBool(mq.connected));
@@ -490,6 +516,7 @@ function renderInfo() {
   fact(m, 'Reconnects', num(mq.reconnects, 0));
   fact(m, 'Note', str(mq.note));
   fact(m, 'Last error', str(mq.lastError), 'bad');
+  });
 
   var stamp = $('infoStamp');
   clear(stamp);
@@ -559,7 +586,11 @@ function ageSince(ms) {
 
 function fmtFloat(v, digits) {
   v = num(v, NaN);
-  return isNaN(v) ? '?' : v.toFixed(digits);
+  if (isNaN(v)) { return '?'; }
+  // Clamped, not trusted: digits is a positional argument a caller can pass -1 to by mistake, and
+  // toFixed answers that with a RangeError that takes the whole render down.
+  var d = Math.max(0, Math.min(20, num(digits, 2)));
+  return v.toFixed(d);
 }
 
 function flagLine(hold) {

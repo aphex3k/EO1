@@ -1032,8 +1032,9 @@ public class WebServer {
      *
      * <p>Three requests are the whole page, and after the first visit they are three empty ones: this
      * server has three worker threads and closes every connection, so the cost of a page load is counted
-     * in handshakes, not in bytes. The validator is the build itself ({@link WebAssets#entityTag()}),
-     * which is why no URL versioning is needed — a new APK cannot be described by an old tag.
+     * in handshakes, not in bytes. The validator is the build plus a digest of these bytes
+     * ({@link WebAssets#etagFor(String)}), which is why no URL versioning is needed: neither a new APK
+     * nor a changed byte of the page can be described by the tag the browser already holds.
      */
     private void serveUi(String assetPath, Map<String, String> headers, OutputStream os)
             throws IOException {
@@ -1044,16 +1045,21 @@ public class WebServer {
             send(os, 404, "text/plain", "not found");
             return;
         }
-        String etag = WebAssets.entityTag();
-        if (WebAssets.notModified(headers.get("if-none-match"), etag)) {
-            writeNotModified(os, etag);
-            return;
-        }
+        // Bytes first, then their validator: the tag is derived from the content (see
+        // WebAssets#etagFor), so it cannot be computed before the asset is in hand. The order is also
+        // what makes the answer correct for two builds of one commit, which a build-derived tag got
+        // wrong on real hardware: the browser revalidated, the frame said "not modified", and the page
+        // kept running a script the APK no longer contained.
         byte[] body = assetBytes(assetPath);
         if (body == null) {
             send(os, 500, "text/plain; charset=utf-8",
                     "this build's web UI is not readable (" + assetPath + "). The JSON routes still"
                     + " work: /state, /files, /log/file, /crash.json, /reports.json.");
+            return;
+        }
+        String etag = assetTag(assetPath);
+        if (WebAssets.notModified(headers.get("if-none-match"), etag)) {
+            writeNotModified(os, etag);
             return;
         }
         writeHead(os, 200, WebAssets.contentTypeForAsset(assetPath), body.length, null, etag);
@@ -1066,6 +1072,17 @@ public class WebServer {
      * still a frame worth diagnosing, so this never takes the connection down — it says what failed and
      * leaves every route the page would have used standing.
      */
+    /** The validator for one bundled asset — its build stamp and a digest of its bytes. */
+    private String assetTag(String assetPath) {
+        try {
+            return assets().etagFor(assetPath);
+        } catch (Throwable t) {
+            // Never fail a response over its validator: the build tag is always available, and a
+            // slightly coarser one means one more full transfer, not a broken page.
+            return WebAssets.entityTag();
+        }
+    }
+
     private byte[] assetBytes(String assetPath) {
         try {
             return assets().get(assetPath);
