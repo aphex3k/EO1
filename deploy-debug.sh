@@ -153,7 +153,9 @@ release only: VERSION_CODE — pass it ABOVE the versionCode the frame's update 
 so the frame does not replace this deploy with the published build (VERSION_CODE=19
 ./deploy-release.sh); EO1_DEPLOY_ALLOW_UNSIGNED=1 builds an unsigned APK anyway (no device will
 take it); EO1_SKIP_REFLECTION_CHECK=1 installs over check-release-reflection.sh finding types Gson
-builds by reflection missing from the APK (a release-only failure: debug frames keep working).
+builds by reflection missing from the APK (a release-only failure: debug frames keep working);
+EO1_SKIP_WEBUI_CHECK=1 installs over check-web-ui.sh finding a page that does not parse, a shell
+that no longer loads /app.css and /app.js, or an assets/web/ file missing or empty in the APK.
 USAGE
 }
 
@@ -1136,6 +1138,23 @@ if [[ "$VARIANT" == "release" ]]; then
     fi
   else
     log "WARNING: ${ROOT}/check-release-reflection.sh is not runnable — nothing checked this build for DTOs R8 merged away."
+  fi
+
+  # The other thing release can break in silence: assets/web/app.js is a real file now, and a
+  # <script> element is parsed whole before any of it runs, so ONE STRAY TOKEN gives a page that
+  # renders, whose tabs still switch and whose buttons still look pressable while every handler in
+  # it is undefined. No JVM test can see that and no compile error either. The gate also reads the
+  # APK, because release sets shrinkResources=true and the frame's whole control plane is these
+  # three assets — an empty one is what WebAssets answers with "asset … is empty".
+  # EO1_SKIP_WEBUI_CHECK=1, same shape as the reflection gate above.
+  if [[ "${EO1_SKIP_WEBUI_CHECK:-}" == "1" ]]; then
+    log "Skipping the web UI gate (EO1_SKIP_WEBUI_CHECK=1) — a page that does not parse still renders, and does nothing."
+  elif [[ -x "${ROOT}/check-web-ui.sh" ]]; then
+    if ! "${ROOT}/check-web-ui.sh" "${ROOT}/${APK_PATH}"; then
+      die "this release build's web UI would not work (see the lines above). Nothing was installed; re-run with EO1_SKIP_WEBUI_CHECK=1 if the gate itself is what is wrong."
+    fi
+  else
+    log "WARNING: ${ROOT}/check-web-ui.sh is not runnable — nothing checked that the page parses or that assets/web/ shipped in this APK."
   fi
 
   # A deployed-but-unpublished release has no entry in publish-update.sh's versionCode -> mapping

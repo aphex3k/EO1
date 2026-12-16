@@ -1,5 +1,6 @@
 package com.aphex3k.eo1;
 
+import android.content.res.AssetManager;
 import android.util.Log;
 
 import com.aphex3k.update.ApkUploadResult;
@@ -38,6 +39,12 @@ import java.util.concurrent.Executors;
  *
  * <p>All threads are defensive: a stray exception must never reach the app's global
  * {@code UncaughtExceptionHandler} (which calls {@code System.exit(2)}).
+ *
+ * <p>The page itself is not built here. {@code /} and the three legacy page URLs serve
+ * {@code assets/web/index.html}, which pulls {@code /app.css} and {@code /app.js} and then drives
+ * everything from the JSON routes — see {@link WebAssets} for why the UI lives in files and how it is
+ * cached, and {@link WebController#buildStateJson(String)} for the {@code skip} parameter the page
+ * polls with.
  */
 public class WebServer {
 
@@ -84,6 +91,14 @@ public class WebServer {
     private static final Charset UTF_8 = Charset.forName("UTF-8");
 
     private final WebController controller;
+    /**
+     * Cached bytes of the bundled UI. Built lazily on the first page request, from
+     * {@link WebController#assetManager()} — this class holds no {@code Context} and must not need one, and
+     * binding the port must not wait on an asset read. Two web threads could race the first request; both
+     * would build an equivalent cache, and {@link WebAssets} caches per path, so the worst case is one
+     * wasted read of the same file.
+     */
+    private volatile WebAssets assets;
     private final Object lock = new Object();
 
     private volatile boolean shuttingDown = false;
@@ -93,8 +108,32 @@ public class WebServer {
     private ExecutorService executor;
     private Thread acceptThread;
 
+    /**
+     * @param controller the app-facing surface. The bundled UI is reached through
+     *                 {@link WebController#assetManager()} on first use, so the constructor needs no
+     *                 {@code Context}: binding the port must not wait on an asset read, and a controller
+     *                 that cannot answer yields a plain-text page naming what is missing rather than a
+     *                 blank 500 — every JSON route stays up either way.
+     */
     public WebServer(WebController controller) {
         this.controller = controller;
+    }
+
+    /** The cached UI, built once. Never null; its reads may still fail, and {@link #assetBytes} reports that. */
+    private WebAssets assets() {
+        WebAssets a = this.assets;
+        if (a != null) {
+            return a;
+        }
+        AssetManager am = null;
+        try {
+            am = controller.assetManager();
+        } catch (Throwable t) {
+            Log.e(TAG, "assetManager() unavailable", t);
+        }
+        a = new WebAssets(am);
+        this.assets = a;
+        return a;
     }
 
     /**
@@ -257,13 +296,25 @@ public class WebServer {
             return "unknown";
         }
         if (path.equals("/") || path.equals("/index.html")) {
-            return "index";
+            return "uiShell";
+        }
+        // The UI's own two files. Exact names only — WebAssets.assetPathFor is an allowlist, so there is
+        // no path here for a traversal to escape from.
+        if (path.equals("/app.css") || path.equals("/app.js")) {
+            return "uiAsset";
         }
         if (path.equals("/state")) {
             return "state";
         }
-        if (path.equals("/logs")) {
-            return "logsPage";
+        if (path.equals("/boot")) {
+            return "boot";
+        }
+        // Three URLs that used to be three server-rendered pages. They are the shell now, and the
+        // client opens the Diagnostics view from location.pathname, so a bookmark or a link from
+        // docs/WEBSERVER.md still lands where it always did. /log.json, /log/file, /crash.json and
+        // /reports.json below are unchanged, and remain the way to read this frame from a script.
+        if (path.equals("/logs") || path.equals("/crashes") || path.equals("/reports")) {
+            return "uiShell";
         }
         if (path.equals("/log.json")) {
             return "logJson";
@@ -521,12 +572,28 @@ public class WebServer {
         Map<String, String> params = parseQuery(query);
 
         switch (routeKey) {
-            case "index":
+            case "uiShell":
                 if (!method.equals("GET")) {
                     send(os, 405, "text/plain", "method not allowed");
                     return;
                 }
-                send(os, 200, "text/html; charset=utf-8", renderIndex());
+                serveUi(WebAssets.assetPathFor(path), headers, os);
+                break;
+
+            case "uiAsset":
+                if (!method.equals("GET")) {
+                    send(os, 405, "text/plain", "method not allowed");
+                    return;
+                }
+                serveUi(WebAssets.assetPathFor(path), headers, os);
+                break;
+
+            case "boot":
+                if (!method.equals("GET")) {
+                    send(os, 405, "text/plain", "method not allowed");
+                    return;
+                }
+                sendJson(os, 200, bootJson());
                 break;
 
             case "state":
@@ -534,15 +601,9 @@ public class WebServer {
                     send(os, 405, "text/plain", "method not allowed");
                     return;
                 }
-                send(os, 200, "application/json", controller.buildStateJson());
-                break;
-
-            case "logsPage":
-                if (!method.equals("GET")) {
-                    send(os, 405, "text/plain", "method not allowed");
-                    return;
-                }
-                send(os, 200, "text/html; charset=utf-8", renderLogsPage());
+                // `skip` is the page's way of not paying for the expensive blocks every ten seconds.
+                // Absent or unparseable means the whole document, exactly as every script sees it.
+                send(os, 200, "application/json", controller.buildStateJson(params.get("skip")));
                 break;
 
             case "logJson":
@@ -580,7 +641,23 @@ public class WebServer {
                     send(os, 404, "text/plain", "not found");
                     return;
                 }
-                streamFile(os, f, contentTypeFor(f.getName()));
+                String type = contentTypeFor(f.getName());
+                // Inline by default, because a preview of the last upload is the only way an operator
+                // mid-library knows where they stopped, and an <img> cannot show an attachment.
+                //
+                // Inline is granted ONLY to the types a browser cannot turn into a document. That
+                // restriction is not decoration: POST /upload is ungated by design (a form POST from any
+                // page the frame's kiosk WebView ever renders can put bytes here), the stored name is
+                // whatever the uploader typed, and an unmapped or absent extension maps to
+                // application/octet-stream — the one type browsers MIME-sniff into something executable.
+                // Attaching those keeps the bytes unrenderable at the frame's own origin, which is the
+                // origin that holds the configuration token in localStorage and passes the same-origin
+                // check on every write. Anything the page cannot preview stays a download; ?dl=1 forces
+                // it for the rest. (X-Content-Type-Options: nosniff in writeHead is the second gate.)
+                boolean previewable = type.startsWith("image/") || type.startsWith("video/")
+                        || type.startsWith("text/");
+                streamFile(os, f, type,
+                        ("1".equals(params.get("dl")) || !previewable) ? f.getName() : null);
                 break;
             }
 
@@ -589,19 +666,21 @@ public class WebServer {
                     send(os, 405, "text/plain", "method not allowed");
                     return;
                 }
+                // Same origin, closing the asymmetry docs/WEBSERVER.md recorded as one: this was the only
+                // destructive route with neither a token nor a provenance check, so a plain cross-origin
+                // form could remove an operator's photograph while the crash-report delete next door was
+                // refused. The revamp puts a Delete button on every row of a phone page, which is the
+                // moment that stopped being acceptable. A headerless client (curl, a script) still
+                // passes, exactly as it does on the two evidence deletes.
+                if (!configWriteAllowed(headers, boundPort)) {
+                    sendJson(os, 403, errorJson("cross-origin request rejected"));
+                    return;
+                }
                 String name = urlDecode(decodePathSegment(path, "/delete"));
                 boolean ok = controller.deleteUploadedFile(name);
                 sendJson(os, ok ? 200 : 404, ok ? okJson("deleted") : errorJson("not found"));
                 break;
             }
-
-            case "crashesPage":
-                if (!method.equals("GET")) {
-                    send(os, 405, "text/plain", "method not allowed");
-                    return;
-                }
-                send(os, 200, "text/html; charset=utf-8", renderCrashesPage());
-                break;
 
             case "crashJson":
                 if (!method.equals("GET")) {
@@ -643,14 +722,6 @@ public class WebServer {
                 sendJson(os, ok ? 200 : 404, ok ? okJson("deleted") : errorJson("not found"));
                 break;
             }
-
-            case "reportsPage":
-                if (!method.equals("GET")) {
-                    send(os, 405, "text/plain", "method not allowed");
-                    return;
-                }
-                send(os, 200, "text/html; charset=utf-8", renderReportsPage());
-                break;
 
             case "reportJson":
                 if (!method.equals("GET")) {
@@ -956,6 +1027,142 @@ public class WebServer {
     }
 
     /**
+     * Serves one bundled UI file out of {@link WebAssets}' cache, or {@code 304 Not Modified} when the
+     * client already holds this build's bytes.
+     *
+     * <p>Three requests are the whole page, and after the first visit they are three empty ones: this
+     * server has three worker threads and closes every connection, so the cost of a page load is counted
+     * in handshakes, not in bytes. The validator is the build itself ({@link WebAssets#entityTag()}),
+     * which is why no URL versioning is needed — a new APK cannot be described by an old tag.
+     */
+    private void serveUi(String assetPath, Map<String, String> headers, OutputStream os)
+            throws IOException {
+        if (assetPath == null) {
+            // Unreachable through dispatch(), which only ever passes what assetPathFor() returned.
+            // Kept as a refusal rather than a fall-through, because a future route that guesses a path
+            // should get a 404 and not a null open.
+            send(os, 404, "text/plain", "not found");
+            return;
+        }
+        String etag = WebAssets.entityTag();
+        if (WebAssets.notModified(headers.get("if-none-match"), etag)) {
+            writeNotModified(os, etag);
+            return;
+        }
+        byte[] body = assetBytes(assetPath);
+        if (body == null) {
+            send(os, 500, "text/plain; charset=utf-8",
+                    "this build's web UI is not readable (" + assetPath + "). The JSON routes still"
+                    + " work: /state, /files, /log/file, /crash.json, /reports.json.");
+            return;
+        }
+        writeHead(os, 200, WebAssets.contentTypeForAsset(assetPath), body.length, null, etag);
+        os.write(body);
+        os.flush();
+    }
+
+    /**
+     * The asset's bytes, or {@code null} with the reason logged. A frame whose assets cannot be read is
+     * still a frame worth diagnosing, so this never takes the connection down — it says what failed and
+     * leaves every route the page would have used standing.
+     */
+    private byte[] assetBytes(String assetPath) {
+        try {
+            return assets().get(assetPath);
+        } catch (Throwable t) {
+            Log.e(TAG, "asset " + assetPath + " unreadable", t);
+            return null;
+        }
+    }
+
+    /**
+     * The page's one startup request: what frame this is, what build, whether the gated routes are open,
+     * and the upload caps the page has to warn about <em>before</em> it sends anything.
+     *
+     * <p>The caps are reported rather than hardcoded in the script for the reason #133 was filed: an
+     * operator learned the 32-part limit from a markdown file and lost a batch to it. A page that copies
+     * a constant from a manual drifts from the code that enforces it; a page that reads it cannot.
+     * Ungated like the rest of the page's startup reads, and carries no secret: {@code trustedNetwork}
+     * is already in {@code /state}, and the token is in neither document.
+     */
+    private JsonObject bootJson() {
+        JsonObject o = new JsonObject();
+        o.addProperty("platform", safe(() -> controller.platform()));
+        o.addProperty("deviceName", deviceName());
+        o.addProperty("ip", safe(() -> controller.localIp()));
+        o.addProperty("webPort", boundPort);
+        o.addProperty("debug", BuildConfig.DEBUG);
+        boolean trusted;
+        try {
+            trusted = controller.trustedNetwork();
+        } catch (Throwable t) {
+            trusted = false;
+        }
+        o.addProperty("trustedNetwork", trusted);
+        o.addProperty("tokenExpected", !trustedNetworkToken().isEmpty());
+        String summary;
+        try {
+            summary = controller.appBuildSummary();
+        } catch (Throwable t) {
+            summary = "";
+        }
+        o.addProperty("buildSummary", summary == null ? "" : summary);
+        o.addProperty("uiEtag", WebAssets.entityTag());
+        JsonObject caps = new JsonObject();
+        caps.addProperty("maxParts", MAX_UPLOAD_PARTS);
+        caps.addProperty("maxBytesPerFile", MAX_UPLOAD_BYTES);
+        caps.addProperty("maxBytesTotal", MAX_UPLOAD_TOTAL_BYTES);
+        // No warnParts: the page warns at exactly maxParts, and a second key naming the same number is
+        // one more field whose producer and consumer can disagree.
+        o.add("upload", caps);
+        String reboot = bootNoteForReboot();
+        if (reboot != null) {
+            o.addProperty("rebootNote", reboot);
+        }
+        return o;
+    }
+
+    /**
+     * One startup line naming the newest self-heal that was <em>not</em> a crash. Deliberately not
+     * folded into the crash count: an EO2 that rebooted itself at 03:00 and the crash that emptied a
+     * store want different sentences, and one badge covering both would hide whichever came second.
+     */
+    private String bootNoteForReboot() {
+        try {
+            File dir = controller.reportDir();
+            DiagnosticsReport.Stats s = DiagnosticsReport.stats(dir);
+            // The trigger token from the file name, not a boolean on Stats: a store whose newest report
+            // is a manual capture is not evidence of a self-recovery, and saying it rebooted would be
+            // reading a name as if it were a result.
+            if (s.count == 0 || !DiagnosticsReport.TRIGGER_REBOOT.equals(s.lastTrigger)
+                    || s.lastAtMs <= 0) {
+                return null;
+            }
+            String refused = DiagnosticsReport.refusedDispatch(dir);
+            return "last self-recovery reboot " + DiagnosticsReport.localTime(s.lastAtMs)
+                    + (refused == null ? " — no record of that reboot command being refused"
+                            : " — its reboot command was REFUSED: " + refused);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** A controller read that must never fail the page: the answer may be wrong, the request may not be. */
+    private String safe(WebControllerRead read) {
+        try {
+            String v = read.get();
+            return v == null ? "" : v;
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    /** API 19 has no {@code java.util.function}; this is the one-call shape {@link #safe} needs. */
+    private interface WebControllerRead {
+        String get() throws Exception;
+    }
+
+    /**
      * {@code POST /update}: stages an APK uploaded from the web UI. Verification runs on the
      * device the same way as the self-update download path (size cap, SHA-256, signature
      * against the installed certificate, strictly newer versionCode); on success the APK is
@@ -1206,224 +1413,15 @@ public class WebServer {
         return trimmed;
     }
 
-    // --- rendering ---
-
-    private String renderIndex() {
-        File dir = controller.uploadedDir();
-        UploadedMedia.FileInfo[] files = controller.listUploadedFiles();
-        StringBuilder sb = new StringBuilder();
-        String platform = controller.platform();
-        String deviceName = deviceName();
-        sb.append(indexTitleHtml(platform, deviceName));
-        sb.append("<style>body{font:14px monospace;background:#111;color:#eee;padding:16px}"
-                + "table{border-collapse:collapse}td,th{padding:4px 8px;text-align:left}"
-                + "button{margin:2px}a{color:#8cf}</style>");
-        sb.append(indexHeadingHtml(platform, deviceName, safeIp(), boundPort));
-        // Attribution a configured service requires, rendered as text and never as a logo: Flickr's
-        // terms forbid its mark without written permission, and permit it only less prominently than the
-        // application's own name.
-        String termsNotice;
-        try {
-            termsNotice = controller.serviceTermsNotice();
-        } catch (Exception e) {
-            termsNotice = "";
-        }
-        if (termsNotice != null && !termsNotice.isEmpty()) {
-            sb.append("<p><small>").append(escapeHtml(termsNotice)).append("</small></p>");
-        }
-        sb.append("<p>").append(escapeHtml(controller.appBuildSummary())).append("</p>");
-        sb.append("<p><a href=\"/state\">state</a> · <a href=\"/logs\">logs</a> · ")
-                .append("<a href=\"/crashes\">crashes</a> · ")
-                .append("<a href=\"/reports\">reports</a> · ")
-                .append("<a href=\"/files\">files (json)</a></p>");
-        String crashNotice = crashNotice();
-        if (crashNotice != null) {
-            sb.append("<p style=\"color:#f88\">").append(crashNotice).append("</p>");
-        }
-        String notice = reportNotice();
-        if (notice != null) {
-            sb.append("<p style=\"color:#fb3\">").append(notice).append("</p>");
-        }
-
-        sb.append("<h2>Upload</h2>");
-        sb.append("<form action=\"/upload\" method=\"post\" enctype=\"multipart/form-data\">");
-        sb.append("<input type=\"file\" name=\"file\" multiple><br>");
-        sb.append("<button>Upload</button>");
-        sb.append("</form>");
-
-        sb.append("<h2>Files</h2>");
-        sb.append("<table><tr><th>Name</th><th>Size</th><th></th><th></th></tr>");
-        if (files.length == 0) {
-            sb.append("<tr><td colspan=\"4\">no uploaded files</td></tr>");
-        }
-        for (UploadedMedia.FileInfo f : files) {
-            sb.append("<tr><td>").append(escapeHtml(f.name)).append("</td>")
-                    .append("<td>").append(f.size / 1024L).append(" KB</td>")
-                    .append("<td><a href=\"/files/").append(escapeHtml(urlEncode(f.name))).append("\">Download</a></td>")
-                    .append("<td><button onclick=\"del('").append(escapeHtmlJs(urlEncode(f.name))).append("')\">Delete</button></td>")
-                    .append("</tr>");
-        }
-        sb.append("</table>");
-
-        sb.append("<h2>Control</h2>");
-        sb.append("<button onclick=\"ctrl('next')\">Next</button>")
-                .append("<button onclick=\"ctrl('screen')\">Screen</button>")
-                .append("<button onclick=\"ctrl('brightness','POST')\">Brightness+</button>")
-                .append("<button onclick=\"ctrl('check-updates')\">Check updates</button>")
-                .append("<button onclick=\"ctrl('install-staged')\">Install on the frame</button>")
-                .append("<button onclick=\"ctrl('update-reset')\">Update reset</button>")
-                .append("<div id=\"updateNotice\"></div>");
-        if (BuildConfig.DEBUG) {
-            sb.append("<br><br><b>Send key (admin)</b> <input type=\"number\" id=\"keycode\" min=\"0\" max=\"65535\" value=\"26\" style=\"width:5em\">")
-                    .append("<button onclick=\"sendKey()\">Send</button>")
-                    .append("<button onclick=\"fillKey(26)\">POWER</button>")
-                    .append("<button onclick=\"fillKey(223)\">SLEEP</button>")
-                    .append("<button onclick=\"fillKey(132)\">F2</button>")
-                    .append("<button onclick=\"fillKey(134)\">F4</button>")
-                    .append("<button onclick=\"fillKey(62)\">SPACE</button>");
-        }
-
-        sb.append(renderDiagnosticsSection());
-        sb.append(renderConfigurationSection());
-        sb.append(renderDeviceNameSection());
-        // After the configuration section on purpose: its JavaScript defines rememberToken() and its token
-        // field, both of which this editor reaches for.
-        sb.append(renderFontScaleSection());
-        sb.append(renderUpdateSection());
-
-        sb.append("<script>");
-        sb.append(controlSectionJs());
-        sb.append("</script>");
-        sb.append("<script>");
-        sb.append(diagnosticsSectionJs());
-        sb.append("</script>");
-        return sb.toString();
-    }
+    // --- what is still rendered here: JSON listings, and the frame's own facts ---
+    //
+    // Everything HTML this server used to build is gone: the page lives in assets/web/ (see
+    // WebAssets) and reads the JSON routes below. The routes that return HTML now return that one file,
+    // and the listings below are what a script — or the page — reads.
 
     /**
-     * The index page's Diagnostics block: one button that produces the same file the frame produces
-     * before it reboots itself, and the newest few of those files. Amber rather than red, and said
-     * out loud to be not a crash — the thing a person scanning this page is looking for.
-     */
-    private String renderDiagnosticsSection() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("<h2>Diagnostics</h2>");
-        sb.append("<p>")
-                .append("<button id=\"diagBtn\" onclick=\"captureReport()\">Capture now</button> ")
-                .append("<span id=\"diagStatus\"></span></p>");
-        sb.append("<p style=\"color:#999\">The same report the frame writes just before it reboots")
-                .append(" itself. Not a crash dump: it is one frame's account of its own state at one")
-                .append(" instant, and it is what to attach to a bug report.</p>");
-        DiagnosticsReport.Info[] reports;
-        try {
-            reports = controller.listReports();
-        } catch (Throwable t) {
-            sb.append("<p>reports unreadable: ").append(escapeHtml(String.valueOf(t)))
-                    .append("</p>");
-            return sb.toString();
-        }
-        sb.append("<table><tr><th>When</th><th>Trigger</th><th>Size</th><th></th><th></th></tr>");
-        if (reports.length == 0) {
-            sb.append("<tr><td colspan=\"5\">no reports stored. Reports are kept for 30 days,")
-                    .append(" or until the store passes 8 MB or 40 files.</td></tr>");
-        }
-        int shown = Math.min(reports.length, 5);
-        for (int i = 0; i < shown; i++) {
-            DiagnosticsReport.Info r = reports[i];
-            String href = "/report/" + escapeHtml(urlEncode(r.name));
-            sb.append("<tr><td>").append(escapeHtml(DiagnosticsReport.localTime(r.epochMillis)))
-                    .append("</td>")
-                    .append("<td>").append(escapeHtml(r.trigger)).append("</td>")
-                    .append("<td>").append(r.sizeBytes / 1024L).append(" KB</td>")
-                    .append("<td><a href=\"").append(href).append("\" download>Download</a></td>")
-                    .append("<td><button onclick=\"delReport('")
-                    .append(escapeHtmlJs(urlEncode(r.name))).append("')\">Delete</button></td>")
-                    .append("</tr>");
-        }
-        sb.append("</table>");
-        if (reports.length > shown) {
-            sb.append("<p>").append(reports.length - shown)
-                    .append(" more &mdash; <a href=\"/reports\">all reports</a></p>");
-        }
-        return sb.toString();
-    }
-
-    /**
-     * The Diagnostics block's JavaScript. Its own {@code <script>} element and package-private so the
-     * routing test can assert on the text it emits: a {@code <script>} is parsed whole before it runs,
-     * so one stray token here would silently undefine {@code captureReport} while the page still
-     * renders and the button still looks pressable.
-     */
-    static String diagnosticsSectionJs() {
-        // The status is set before the fetch resolves, because a capture on a wedged frame can take
-        // the whole deadline and a button that appears to do nothing invites a second click.
-        return "function captureReport(){var b=document.getElementById('diagBtn');"
-                + "var s=document.getElementById('diagStatus');"
-                + "if(b)b.disabled=true;if(s)s.textContent='capturing...';"
-                + "fetch('/reports/capture',{method:'POST'}).then(r=>r.json()).then(function(j){"
-                + "if(s)s.textContent=j.ok?('wrote '+j.name+' ('+Math.round(j.bytes/1024)+' KB in '"
-                + "+j.elapsedMs+'ms)'):(j.msg||'no report written');"
-                + "if(j.ok)setTimeout(function(){location.reload();},600);})"
-                + ".catch(function(){if(s)s.textContent='capture request failed';})"
-                + ".then(function(){if(b)b.disabled=false;});}"
-                + "function delReport(n){if(!confirm('Delete '+n+'?'))return;"
-                + "fetch('/report/'+n+'/delete',{method:'POST'}).then(r=>r.json())"
-                + ".then(function(){location.reload();});}";
-    }
-
-    /**
-     * One line saying what the frame has already written about itself. Reads {@code stats()} only, for
-     * the reason given at {@link #crashNotice()}: the landing page must not open every stored report.
-     */
-    private String reportNotice() {
-        try {
-            DiagnosticsReport.Stats s = DiagnosticsReport.stats(controller.reportDir());
-            if (s.count == 0) {
-                return null;
-            }
-            String refused = DiagnosticsReport.refusedDispatch(controller.reportDir());
-            return "latest diagnostics report: " + escapeHtml(s.lastTrigger == null ? "?" : s.lastTrigger)
-                    + " at " + escapeHtml(DiagnosticsReport.localTime(s.lastAtMs))
-                    // A -reboot- name says the frame asked. This is where a reader learns nothing
-                    // listened, which is the difference between a self-healed frame and a wedged one.
-                    + (refused == null ? "" : " &mdash; <b>its reboot command was refused</b> ("
-                            + escapeHtml(refused) + ")")
-                    + " &mdash; see <a href=\"/reports\">reports</a>.";
-        } catch (Throwable t) {
-            return null;
-        }
-    }
-
-    /**
-     * The index page's own JavaScript, package-private so the routing test can assert on the text it emits.
-     * A {@code <script>} element is parsed whole before it runs, so one misplaced token in here silently
-     * undefines every function in it while the page still renders — hence: no fragment below may leave a
-     * string literal open for the next one to close.
-     */
-    static String controlSectionJs() {
-        return "function ctrl(a,m){fetch('/control?action='+a,{method:m||'GET'}).then(r=>r.json()).then(j=>alert(j.action+':'+(j.fired?'fired':'unknown')));}"
-                // An update no silent transport can install stays staged and says so here, instead of
-                // putting a confirmation dialog on an unattended screen. textContent, never innerHTML:
-                // expectedVersionName arrives in a manifest fetched off the network.
-                + "function updateNotice(){fetch('/state').then(r=>r.json()).then(function(j){"
-                + "var n=document.getElementById('updateNotice');var u=j&&j.update;if(!n)return;"
-                + "if(u&&u.needsHumanConfirmation){n.textContent=\"Update \""
-                + "+(u.expectedVersionName||u.expectedVersionCode)"
-                + "+\" is staged, but this frame cannot install it by itself (install mode: \""
-                + "+u.installMode+\"). Use the Install button above, then confirm the dialog on the frame - an OTG keyboard or mouse works. It stays staged and retryable until then\";}"
-                + "else if(u&&u.state=='INSTALL_PENDING'&&u.installFiredAtMs){"
-                + "n.textContent=\"An install is in flight; the frame retries on its own if it does not land.\";}"
-                + "else{n.textContent='';}}).catch(function(){});}"
-                + "updateNotice();"
-                + "function fillKey(n){document.getElementById('keycode').value=n;}"
-                + "function sendKey(){var c=document.getElementById('keycode').value;fetch('/control?action=keyevent&code='+encodeURIComponent(c),{method:'POST'}).then(r=>r.json()).then(j=>alert('keyevent '+(document.getElementById('keycode').value)+':'+(j.fired?'fired':'failed')));}"
-                + "function del(n){if(!confirm('Delete '+n+'?'))return;"
-                + "fetch('/files/'+n+'/delete',{method:'POST'}).then(r=>r.json()).then(j=>location.reload());}";
-    }
-
-    /**
-     * This frame's device name, read defensively: the header is on every page, and a controller that
-     * cannot reach its preferences must yield "no name" rather than a failed request.
+     * This frame's device name, for {@code /boot}: the header is the first thing the page renders, and a
+     * controller that cannot reach its preferences must yield "no name" rather than a failed request.
      */
     private String deviceName() {
         try {
@@ -1432,22 +1430,6 @@ public class WebServer {
         } catch (Throwable t) {
             return "";
         }
-    }
-
-    /**
-     * A device name's contribution to a page title or heading: {@code "Kitchen · "}, or nothing at all
-     * when the frame was never named — which is what keeps every header byte-identical to the one this
-     * server produced before the field existed. Escaped here, so no caller can forget to.
-     */
-    static String deviceNamePrefixHtml(String deviceName) {
-        String label = deviceName == null ? "" : deviceName.trim();
-        return label.isEmpty() ? "" : escapeHtml(label) + " · ";
-    }
-
-    /** The doctype and {@code <title>} of the index page. See {@link #deviceNamePrefixHtml}. */
-    static String indexTitleHtml(String platform, String deviceName) {
-        return "<!doctype html><meta charset=\"utf-8\"><title>"
-                + deviceNamePrefixHtml(deviceName) + escapeHtml(platform) + "</title>";
     }
 
     /**
@@ -1488,552 +1470,6 @@ public class WebServer {
         return trimmed.isEmpty() ? null : trimmed;
     }
 
-    /** The index page's {@code <h1>}. */
-    static String indexHeadingHtml(String platform, String deviceName, String ip, int port) {
-        return "<h1>" + deviceNamePrefixHtml(deviceName) + escapeHtml(platform)
-                + " frame @ " + escapeHtml(ip) + " (port " + port + ")</h1>";
-    }
-
-    /**
-     * The Device name section of the index page. The name is always visible in the header above; this
-     * is the editor, and like the other write paths it is offered only with trusted network on, since
-     * the label is per-device and the gate that keeps one frame's settings off another's is the right
-     * gate for it.
-     */
-    private String renderDeviceNameSection() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("<h2>Device name</h2>");
-        if (!trustedNetwork()) {
-            sb.append("<p>Set in the <i>About</i> tab of the on-device options dialog. Renaming from "
-                    + "the browser is disabled while <i>Trusted Network</i> is off there.</p>");
-            return sb.toString();
-        }
-        sb.append("<p>A label for <b>this</b> frame only. It is not part of the configuration document, "
-                + "so exporting or importing a configuration cannot relabel another frame. It appears in "
-                + "the header above and in the frame's own debug overlay. Empty clears it.</p>");
-        sb.append("<p><input id=\"devName\" type=\"text\" size=\"32\" maxlength=\"")
-                .append(SettingsManager.DEVICE_NAME_MAX_CHARS)
-                .append("\" value=\"").append(escapeHtml(deviceName()))
-                .append("\" placeholder=\"Kitchen\"> ")
-                .append("<button onclick=\"nameFrame()\">Set</button></p>");
-        sb.append("<div id=\"devNameStatus\"></div>");
-        sb.append("<script>");
-        sb.append(deviceNameSectionJs());
-        sb.append("</script>");
-        return sb.toString();
-    }
-
-    /**
-     * The device-name editor's JavaScript. Package-private so the routing test can assert the write
-     * really is a POST to the gated endpoint, and that it reaches for the same remembered token the
-     * configuration editor stores it under.
-     */
-    static String deviceNameSectionJs() {
-        return "function nameFrame(){"
-                + "var v=document.getElementById('devName').value;"
-                + "var t=(document.getElementById('cfgToken').value||'').trim();"
-                + "if(!t){try{t=localStorage.getItem('eo1.cfg.token')||'';}catch(e){}}"
-                + "if(!t){alert('Enter the configuration token first (options dialog on the frame).');return;}"
-                + "document.getElementById('devNameStatus').textContent='saving...';"
-                + "fetch('/devicename?token='+encodeURIComponent(t),{method:'POST',body:v})"
-                + ".then(function(r){return r.json().then(function(j){return {s:r.status,j:j};});})"
-                + ".then(function(x){"
-                + "var st=document.getElementById('devNameStatus');"
-                + "if(!x.j||!x.j.ok){st.textContent='rejected: '+((x.j&&x.j.msg)||('HTTP '+x.s));return;}"
-                + "rememberToken(t);"
-                + "document.getElementById('devName').value=x.j.name;"
-                // The header is server-rendered, so the only honest way to show the new name in it is
-                // to re-read the page. Brief pause first, so the verdict is visible.
-                + "st.textContent=(x.j.cleared?'name cleared':'name saved')+', reloading...';"
-                + "setTimeout(function(){location.reload();},600);})"
-                + ".catch(function(e){document.getElementById('devNameStatus').textContent='failed: '+e;});}";
-    }
-
-    /**
-     * This frame's font-scale multiplier, read defensively: like {@link #deviceName()} a page must still
-     * render when the store will not answer, and the honest fallback is the default the frame is already
-     * rendering at.
-     */
-    private int fontScalePercent() {
-        try {
-            int percent = controller.frameFontScalePercent();
-            return FrameTypography.isAllowed(percent) ? percent : FrameTypography.DEFAULT_PERCENT;
-        } catch (Throwable t) {
-            return FrameTypography.DEFAULT_PERCENT;
-        }
-    }
-
-    /**
-     * What one {@code sp} costs on this frame's resources, measured. A controller that cannot answer yields
-     * {@code -1}, which the page renders as the asked-for number rather than as a zero — a zero here would
-     * read as "no text at all".
-     */
-    private float fontScaleAppliedPxPerSp() {
-        try {
-            float px = controller.frameFontScaleAppliedPxPerSp();
-            return px > 0f ? px : -1f;
-        } catch (Throwable t) {
-            return -1f;
-        }
-    }
-
-    /**
-     * The text-size section of the index page, offered only with trusted network on — the same gate as the
-     * device name, because what it changes is one box.
-     */
-    private String renderFontScaleSection() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("<h2>Text size</h2>");
-        if (!trustedNetwork()) {
-            sb.append("<p>The multiplier that scales every font this frame draws is editable only with "
-                    + "<i>Trusted Network</i> on and the configuration token. Until then it is at its "
-                    + "default; the value in effect is in <a href=\"/state\">state</a> under "
-                    + "<code>font</code>.</p>");
-            return sb.toString();
-        }
-        int percent = fontScalePercent();
-        float asked = FrameTypography.pxPerSp(percent);
-        float measured = fontScaleAppliedPxPerSp();
-        sb.append("<p>A multiplier on <b>every</b> text size this frame draws — the debug board, the "
-                + "now-playing banner, the options dialog. The frame's own display updates immediately, with "
-                + "no restart; a settings dialog that is <em>open</em> across the change keeps the size it "
-                + "inflated with until its pages are next inflated, because those views already hold pixels. "
-                + "This is per-frame state, not part of the configuration document: what it corrects is what "
-                + "<i>this</i> frame's ROM reports about its own panel, so importing a configuration here "
-                + "cannot resize another frame's text.</p>");
-        // Measured first, and the asked-for number only beside it when they differ: one of these is what the
-        // panel is doing and the other is what the rule wanted, and a page that quotes only the second can
-        // describe a scale the platform never installed as though it were on the wall.
-        sb.append("<p>One <code>sp</code> currently costs ")
-                .append(measured > 0f ? measured : asked).append(" px on this frame")
-                .append(Math.abs(measured - asked) <= 1e-3f ? ""
-                        : " (the rule asks for " + asked + " — the frame did not take it)")
-                .append("; the design size for every frame is ")
-                .append(FrameTypography.pxPerSp(FrameTypography.DEFAULT_PERCENT))
-                .append(" px. Send a multiplier (<code>1.25</code>) or a percentage "
-                        + "(<code>125%</code>), from ")
-                .append(FrameTypography.MIN_PERCENT / 100f).append(" to ")
-                .append(FrameTypography.MAX_PERCENT / 100f).append(".</p>");
-        sb.append("<p><input id=\"fontScale\" type=\"text\" size=\"8\" value=\"")
-                .append(percent / 100f)
-                .append("\" placeholder=\"1.0\"> ")
-                .append("<button onclick=\"setFontScale()\">Set</button>")
-                .append(" <button onclick=\"setFontScale('1')\">Reset to 1.0</button></p>");
-        sb.append("<div id=\"fontScaleStatus\"></div>");
-        sb.append("<script>");
-        sb.append(fontScaleSectionJs());
-        sb.append("</script>");
-        return sb.toString();
-    }
-
-    /**
-     * The text-size editor's JavaScript. Package-private for the routing test, which asserts the write is a
-     * POST to the token-gated endpoint and reaches for the same remembered token the configuration editor
-     * stores it under. The page is server-rendered, so the value shown after a change is only honest once the
-     * page has been re-read — same reason the device-name editor reloads.
-     */
-    static String fontScaleSectionJs() {
-        return "function setFontScale(v){"
-                + "if(typeof v!=='string'){v=document.getElementById('fontScale').value;}"
-                + "var t=(document.getElementById('cfgToken').value||'').trim();"
-                + "if(!t){try{t=localStorage.getItem('eo1.cfg.token')||'';}catch(e){}}"
-                + "if(!t){alert('Enter the configuration token first (options dialog on the frame).');return;}"
-                + "document.getElementById('fontScaleStatus').textContent='applying...';"
-                + "fetch('/fontscale?token='+encodeURIComponent(t),{method:'POST',body:v})"
-                + ".then(function(r){return r.json().then(function(j){return {s:r.status,j:j};});})"
-                + ".then(function(x){"
-                + "var st=document.getElementById('fontScaleStatus');"
-                + "if(!x.j||!x.j.ok){st.textContent='rejected: '+((x.j&&x.j.msg)||('HTTP '+x.s));return;}"
-                + "rememberToken(t);"
-                + "document.getElementById('fontScale').value=x.j.percent/100;"
-                + "var msg=(x.j.percent===x.j.requestedPercent?'set to ':'refused, still ')+"
-                + "x.j.percent+'% ('+x.j.pxPerSp+' px per sp)';"
-                + "st.textContent=msg+', reloading...';"
-                + "setTimeout(function(){location.reload();},600);})"
-                + ".catch(function(e){document.getElementById('fontScaleStatus').textContent='failed: '+e;});}";
-    }
-
-    /**
-     * The Configuration section of the index page. With trusted network off it is a notice; on,
-     * it asks for the per-device configuration token and loads the full editor (backends
-     * table, credentials, interval, time zone, quiet-hour cron rows, self-update, MQTT, Save,
-     * Export/Import) from {@code GET /config} with the token. The configuration JSON is never
-     * embedded in the page itself.
-     */
-    private String renderConfigurationSection() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("<h2>Configuration</h2>");
-        if (!trustedNetwork()) {
-            sb.append("<p>Trusted network is <b>off</b> — full configuration (credentials, backends, "
-                    + "import/export) is disabled. Enable the <i>Trusted Network</i> checkbox in the "
-                    + "on-device options dialog to allow it. The read-only summary is in "
-                    + "<a href=\"/state\">state</a>.</p>");
-            return sb.toString();
-        }
-        sb.append("<p>Full device configuration — credentials are shown, stored cleartext on the "
-                + "device. Loading and saving require the per-device <b>configuration token</b> "
-                + "(shown in the on-device options dialog next to the <i>Trusted Network</i> "
-                + "checkbox; the browser remembers it in localStorage). Save applies to the "
-                + "running device (time zone re-applied, rotation restarted).</p>");
-        sb.append("<p>Configuration token: "
-                + "<input id=\"cfgToken\" type=\"password\" size=\"32\" style=\"font-family:monospace\" "
-                + "placeholder=\"from the on-device options dialog\"> "
-                + "<button onclick=\"loadConfig()\">Load</button></p>");
-        sb.append("<div id=\"cfgEditor\" style=\"display:none\">");
-        sb.append("<table id=\"cfgBackends\"></table>");
-        // A removal request has no inbound channel on a LAN-only kiosk, so the honest answer is this
-        // control: paste the asset key — /state's media.current.key names the photo on screen — and the
-        // frame stops showing it and stops fetching it, durably. Leaving the field empty and choosing a
-        // backend forgets everything that backend has ever listed.
-        sb.append("<p>Removal request — asset key (leave empty to forget a whole Flickr backend): "
-                + "<input id=\"forgetAsset\" size=\"48\" placeholder=\"flickr-1:...\"></p>");
-        sb.append("<p><button onclick=\"addCfgBackend('immich')\">+ Add Immich backend</button> ")
-            .append("<button onclick=\"addCfgBackend('flickr')\">+ Add Flickr backend</button> ")
-                .append("<button onclick=\"addCfgBackend('local')\">+ Add local uploads</button> ")
-                .append("<button onclick=\"addCfgBackend('web')\">+ Add website</button> ")
-                .append("<button onclick=\"forgetMediaForRow()\">Forget this Flickr asset</button> ")
-                .append("<button onclick=\"exportConfig()\">Export configuration</button> ")
-                .append("<button onclick=\"document.getElementById('cfgImportFile').click()\">Import configuration</button></p>");
-        sb.append("<input type=\"file\" id=\"cfgImportFile\" accept=\".json,application/json\" "
-                + "style=\"display:none\" onchange=\"importConfig(this)\">");
-        sb.append("<table>")
-                .append("<tr><th>Slideshow interval (minutes)</th><td><input id=\"cfgInterval\" type=\"number\" min=\"1\"></td></tr>")
-                .append("<tr><th>Time zone (IANA id)</th><td><input id=\"cfgTimezone\" size=\"30\" placeholder=\"America/Los_Angeles\"></td></tr>")
-                .append("<tr><th>Self-update manifest URL (empty = off)</th><td><input id=\"cfgUpdateUrl\" size=\"50\" placeholder=\"http://host/eo1/update-manifest.json\"></td></tr>")
-                .append("<tr><th>Update check interval (minutes)</th><td><input id=\"cfgUpdateCheck\" type=\"number\" min=\"5\" max=\"1440\"></td></tr>")
-                .append("<tr><th>Reboot if nothing else recovers it</th><td><input id=\"cfgAutoReboot\" type=\"checkbox\"> ")
-                .append("<span style=\"color:#666\">last rung of the kiosk watchdog. Re-driving the rotation, ")
-                .append("tearing the player down, cycling Wi-Fi and restarting the app happen whether or not ")
-                .append("this is on — it only licenses the final reboot.</span></td></tr>")
-                .append("<tr><th>MQTT host</th><td><input id=\"cfgMqttHost\" size=\"30\"></td></tr>")
-                .append("<tr><th>MQTT port</th><td><input id=\"cfgMqttPort\" type=\"number\"></td></tr>")
-                .append("<tr><th>MQTT protocol</th><td><input id=\"cfgMqttProtocol\" size=\"10\"></td></tr>")
-                .append("<tr><th>MQTT user</th><td><input id=\"cfgMqttUser\" size=\"20\"></td></tr>")
-                .append("<tr><th>MQTT password</th><td><input id=\"cfgMqttPassword\" type=\"password\" size=\"20\"></td></tr>")
-                .append("</table>");
-        sb.append("<h3>Quiet hours (cron: minute hour day month weekday)</h3>");
-        sb.append("<div id=\"cfgQuiet\"></div>");
-        sb.append("<button onclick=\"addCfgQuiet()\">+ Add quiet window</button><br>");
-        sb.append("<p><button onclick=\"saveConfig()\">Save configuration</button></p>");
-        sb.append("</div>");
-        sb.append("<script>");
-        sb.append("var CONFIG=null;");
-        sb.append(cfgSectionJs());
-        sb.append("</script>");
-        return sb.toString();
-    }
-
-    /**
-     * The config editor's JavaScript. Package-private so the round-trip test can assert that every
-     * backend field the editor renders is also re-serialized by {@code collectCfg()} — a field that
-     * renders but is not collected is deleted from the user's configuration on the next save.
-     */
-    static String cfgSectionJs() {
-        return "function escCfg(s){s=(s===undefined||s===null)?'':String(s);"
-                + "return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}"
-                + "function cfgBackends(){return Array.isArray(CONFIG.backends)?CONFIG.backends:[];}"
-                + "function renderCfgBackends(){"
-                + "var t=document.getElementById('cfgBackends');"
-                + "t.innerHTML='<tr><th>ID</th><th>Type</th><th>Enabled</th><th>Server</th><th>Username</th><th>Password</th><th>API</th><th></th></tr>';"
-                + "cfgBackends().forEach(function(b,i){"
-                + "var tr=document.createElement('tr');"
-                + "var h='<td>'+escCfg(b.id)+'</td><td>'+escCfg(b.type)+'</td>';"
-                + "if(b.type==='immich'||b.type==='web'){"
-                + "var ph=(b.type==='web')?'http://host/page':'http://immich:2283';"
-                + "h+='<td><input type=\"checkbox\" class=\"cfgEnabled\" '+(b.enabled!==false?'checked':'')+'></td>'"
-                + "+'<td><input class=\"cfgHost\" size=\"30\" value=\"'+escCfg(b.host)+'\" placeholder=\"'+ph+'\"></td>';"
-                + "if(b.type==='immich'){"
-                + "h+='<td><input class=\"cfgUser\" size=\"15\" value=\"'+escCfg(b.userid)+'\"></td>'"
-                + "+'<td><input class=\"cfgPass\" type=\"password\" size=\"15\" value=\"'+escCfg(b.password)+'\"></td>'"
-                + "+'<td><input class=\"cfgApi\" size=\"10\" value=\"'+escCfg(b.apiVersion||'auto')+'\"></td>';"
-                + "}else{h+='<td colspan=\"3\"></td>';}"
-                + "}else if(b.type==='flickr'){"
-                // Three columns' worth of cells, so the row still sums to the eight-column header: a
-                // Flickr entry has no server and no username. Both fields it does have must still be
-                // rendered, because collectCfg() replaces cfg.backends wholesale and a field no row
-                // draws is a field that silently disappears on save.
-                + "h+='<td><input type=\"checkbox\" class=\"cfgEnabled\" '+(b.enabled!==false?'checked':'')+'></td>'"
-                + "+'<td colspan=\"3\">stream <input class=\"cfgSource\" size=\"30\" value=\"'+escCfg(b.source)+'\" placeholder=\"https://www.flickr.com/photos/you/\"> '"
-                + "+'key <input class=\"cfgKey\" type=\"password\" size=\"30\" value=\"'+escCfg(b.apiKey)+'\" placeholder=\"application key\"></td>'"
-                + "+'<td></td>';"
-                + "}else{h+='<td colspan=\"5\">local uploads (files stored on this frame - no server, no login)</td>';}"
-                + "h+='<td><button onclick=\"removeCfgBackend('+i+')\">Remove</button></td>';"
-                + "tr.innerHTML=h;t.appendChild(tr);});}"
-                + "function nextBackendId(prefix){"
-                + "var max=0;var re=new RegExp('^'+prefix+'-(\\\\d+)$');"
-                + "cfgBackends().forEach(function(b){var m=re.exec(String(b.id||''));if(m){var n=parseInt(m[1],10);if(n>max)max=n;}});"
-                + "return prefix+'-'+(max+1);}"
-                + "function addCfgBackend(type){"
-                + "if(type==='local'&&cfgBackends().some(function(b){return b.type==='local';})){alert('Local uploads backend already present');return;}"
-                + "if(!CONFIG.backends)CONFIG.backends=[];"
-                + "if(type==='immich'){CONFIG.backends.push({type:'immich',id:nextBackendId('immich'),host:'',userid:'',password:'',apiVersion:'auto',enabled:true});}"
-                + "else if(type==='web'){CONFIG.backends.push({type:'web',id:nextBackendId('web'),host:'',enabled:true});}"
-                + "else if(type==='flickr'){CONFIG.backends.push({type:'flickr',id:nextBackendId('flickr'),apiKey:'',source:'',enabled:true});}"
-                + "else{CONFIG.backends.push({type:'local',id:'local'});}"
-                + "renderCfgBackends();}"
-                + "function removeCfgBackend(i){if(!CONFIG.backends)return;CONFIG.backends.splice(i,1);renderCfgBackends();}"
-                + "function forgetMediaForRow(){"
-                + "var f=cfgBackends().filter(function(b){return b.type==='flickr';});"
-                + "if(!f.length){alert('No Flickr backend configured on this frame.');return;}"
-                + "if(f.length>1){forgetFlickrChooser(f);return;}"
-                + "forgetMedia(f[0].id);}"
-                + "function forgetFlickrChooser(list){"
-                + "var names=list.map(function(b){return b.id;}).join(', ');"
-                + "var pick=prompt('Which Flickr backend? One of: '+names);"
-                + "if(pick&&list.some(function(b){return b.id===pick.trim();}))forgetMedia(pick.trim());}"
-                + "function forgetMedia(backendId){"
-                + "var t=cfgTokenValue();"
-                + "if(!t){alert('Enter the configuration token first (options dialog on the frame).');return;}"
-                + "var q='/forget?token='+encodeURIComponent(t)+'&backend='+encodeURIComponent(backendId);"
-                + "var a=document.getElementById('forgetAsset');"
-                + "if(a&&a.value.trim())q+='&asset='+encodeURIComponent(a.value.trim());"
-                + "fetch(q,{method:'POST'}).then(function(r){return r.json();})"
-                + ".then(function(j){alert(j.forgotten===undefined?(j.error||'failed'):('stopped holding '+j.forgotten+' asset(s)'));})"
-                + ".catch(function(e){alert('Forget failed: '+e);});}"
-                + "function renderCfgQuiet(){"
-                + "var c=document.getElementById('cfgQuiet');c.innerHTML='';"
-                + "(Array.isArray(CONFIG.quietHours)?CONFIG.quietHours:[]).forEach(function(w,i){"
-                + "var d=document.createElement('div');"
-                + "d.innerHTML='<input class=\"cfgQuietWin\" size=\"30\" style=\"font-family:monospace\" value=\"'+escCfg(w)+'\">'"
-                + "+' <button onclick=\"removeCfgQuiet('+i+')\">Remove</button>';"
-                + "c.appendChild(d);});}"
-                + "function addCfgQuiet(){if(!CONFIG.quietHours)CONFIG.quietHours=[];CONFIG.quietHours.push('* 22-23,0-6 * * *');renderCfgQuiet();}"
-                + "function removeCfgQuiet(i){if(!CONFIG.quietHours)return;CONFIG.quietHours.splice(i,1);renderCfgQuiet();}"
-                + "function collectCfg(){"
-                + "var rows=Array.prototype.slice.call(document.querySelectorAll('#cfgBackends tr')).slice(1);"
-                + "var cfg=JSON.parse(JSON.stringify(CONFIG));"
-                + "cfg.backends=rows.map(function(tr){"
-                + "var b={id:String(tr.cells[0].textContent),type:String(tr.cells[1].textContent)};"
-                // Both host-bearing types must be re-serialized here: rows.map() replaces
-                // cfg.backends wholesale, so a field no row renders is dropped on save. For a web
-                // row that field is its only content — the page URL.
-                + "if(b.type==='immich'||b.type==='web'){"
-                + "b.enabled=!!tr.querySelector('.cfgEnabled').checked;"
-                + "b.host=(tr.querySelector('.cfgHost').value||'').trim();}"
-                + "if(b.type==='flickr'){"
-                + "b.enabled=!!tr.querySelector('.cfgEnabled').checked;"
-                + "b.source=(tr.querySelector('.cfgSource').value||'').trim();"
-                + "b.apiKey=tr.querySelector('.cfgKey').value||'';"
-                + "return b;}"
-                + "if(b.type==='immich'){"
-                + "b.userid=(tr.querySelector('.cfgUser').value||'').trim();"
-                + "b.password=tr.querySelector('.cfgPass').value||'';"
-                + "var api=(tr.querySelector('.cfgApi').value||'').trim();"
-                + "b.apiVersion=api||'auto';}"
-                + "return b;});"
-                + "cfg.quietHours=Array.prototype.map.call(document.querySelectorAll('.cfgQuietWin'),function(el){return (el.value||'').trim();})"
-                + ".filter(function(s){return s.length>0;});"
-                + "cfg.interval=Math.max(1,parseInt(document.getElementById('cfgInterval').value,10)||1);"
-                + "cfg.updateManifestUrl=(document.getElementById('cfgUpdateUrl').value||'').trim();"
-                + "var uc=parseInt(document.getElementById('cfgUpdateCheck').value,10);"
-                + "cfg.updateCheckIntervalMinutes=isNaN(uc)?120:Math.max(5,Math.min(1440,uc));"
-                + "cfg.autoReboot=!!document.getElementById('cfgAutoReboot').checked;"
-                + "cfg.selectedTimeZoneId=(document.getElementById('cfgTimezone').value||'').trim();"
-                + "cfg.mqttHost=(document.getElementById('cfgMqttHost').value||'').trim();"
-                + "var mp=parseInt(document.getElementById('cfgMqttPort').value,10);"
-                + "cfg.mqttPort=isNaN(mp)?1883:mp;"
-                + "cfg.mqttProtocol=(document.getElementById('cfgMqttProtocol').value||'').trim();"
-                + "cfg.mqttUser=(document.getElementById('cfgMqttUser').value||'').trim();"
-                + "cfg.mqttPassword=document.getElementById('cfgMqttPassword').value||'';"
-                + "return cfg;}"
-                + "function cfgTokenValue(){return (document.getElementById('cfgToken').value||'').trim();}"
-                + "function rememberToken(t){try{localStorage.setItem('eo1.cfg.token',t);}catch(e){}}"
-                + "function loadConfig(){"
-                + "var t=cfgTokenValue();"
-                + "if(!t){alert('Enter the configuration token first (options dialog on the frame).');return;}"
-                + "fetch('/config?token='+encodeURIComponent(t))"
-                + ".then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(j.msg||('HTTP '+r.status));return j;});})"
-                + ".then(function(j){CONFIG=j;rememberToken(t);document.getElementById('cfgEditor').style.display='';fillCfg();})"
-                + ".catch(function(e){alert('Load failed: '+e);});}"
-                + "function fillCfg(){"
-                + "document.getElementById('cfgInterval').value=CONFIG.interval||5;"
-                + "document.getElementById('cfgTimezone').value=CONFIG.selectedTimeZoneId||'';"
-                + "document.getElementById('cfgUpdateUrl').value=CONFIG.updateManifestUrl||'';"
-                + "document.getElementById('cfgUpdateCheck').value=CONFIG.updateCheckIntervalMinutes||120;"
-                + "document.getElementById('cfgAutoReboot').checked=CONFIG.autoReboot===true;"
-                + "document.getElementById('cfgMqttHost').value=CONFIG.mqttHost||'';"
-                + "document.getElementById('cfgMqttPort').value=CONFIG.mqttPort||1883;"
-                + "document.getElementById('cfgMqttProtocol').value=CONFIG.mqttProtocol||'';"
-                + "document.getElementById('cfgMqttUser').value=CONFIG.mqttUser||'';"
-                + "document.getElementById('cfgMqttPassword').value=CONFIG.mqttPassword||'';"
-                + "renderCfgBackends();renderCfgQuiet();}"
-                + "function saveConfig(){"
-                + "if(!CONFIG){alert('Load the configuration first.');return;}"
-                + "var t=cfgTokenValue();"
-                + "if(!t){alert('Enter the configuration token first.');return;}"
-                + "fetch('/config?token='+encodeURIComponent(t),{method:'POST',body:JSON.stringify(collectCfg())})"
-                + ".then(function(r){return r.json();})"
-                + ".then(function(j){alert(j.ok?'Configuration saved':'Error: '+j.msg);if(j.ok)location.reload();})"
-                + ".catch(function(e){alert('Save failed: '+e);});}"
-                + "function exportConfig(){"
-                + "var t=cfgTokenValue();"
-                + "if(!t){alert('Enter the configuration token first.');return;}"
-                + "location.href='/config/download?token='+encodeURIComponent(t);}"
-                + "function importConfig(input){"
-                + "var f=input.files&&input.files[0];input.value='';"
-                + "if(!f)return;"
-                + "var t=cfgTokenValue();"
-                + "if(!t){alert('Enter the configuration token first.');return;}"
-                + "var rd=new FileReader();"
-                + "rd.onload=function(){"
-                + "fetch('/config/import?token='+encodeURIComponent(t),{method:'POST',body:rd.result})"
-                + ".then(function(r){return r.json();})"
-                + ".then(function(j){alert(j.ok?'Configuration imported':'Error: '+j.msg);if(j.ok)location.reload();})"
-                + ".catch(function(e){alert('Import failed: '+e);});};"
-                + "rd.readAsText(f);}"
-                + "(function(){var t='';"
-                + "try{t=localStorage.getItem('eo1.cfg.token')||'';}catch(e){}"
-                + "if(t){document.getElementById('cfgToken').value=t;loadConfig();}})();";
-    }
-
-    /**
-     * The "Update (APK upload)" section of the index page. With trusted network off it is a
-     * notice; on, it offers the APK upload form, gated by the same per-device configuration
-     * token as the config endpoints (same input, remembered in localStorage). After a
-     * successful upload the computed SHA-256 is shown so the user can check it against the
-     * published release; Install/Reset reuse the {@code /control} actions. When an APK is
-     * already staged, an on-load {@code /state} fetch re-shows the checksum and the buttons
-     * after a page reload.
-     */
-    private String renderUpdateSection() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("<h2>Update (APK upload)</h2>");
-        if (!trustedNetwork()) {
-            sb.append("<p>APK upload is disabled — it requires the <i>Trusted Network</i> "
-                    + "checkbox in the on-device options dialog.</p>");
-            return sb.toString();
-        }
-        sb.append("<p>Upload a signed release APK to stage it for install. The upload is verified "
-                + "the same way as the self-update download (size cap, SHA-256, signature against "
-                + "the installed app, strictly newer versionCode). The computed SHA-256 is shown "
-                + "after upload — check it against the published release before installing. The "
-                + "staged APK is not installed automatically.</p>");
-        sb.append("<p><input type=\"file\" id=\"apkFile\" accept=\".apk,application/vnd.android.package-archive\"> "
-                + "<button onclick=\"uploadApk()\">Upload APK</button></p>");
-        sb.append("<div id=\"apkStatus\"></div>");
-        sb.append("<script>");
-        sb.append(updateSectionJs());
-        sb.append("</script>");
-        return sb.toString();
-    }
-
-    static String updateSectionJs() {
-        return "function stagedBlock(sha,bytes){"
-                + "var h='<p><b>SHA-256: </b><code style=\"display:block;word-break:break-all\">'+sha+'</code><br>'"
-                + "+bytes+' bytes. Verify this checksum against the published release before installing.</p>'"
-                + "+'<p><button id=\"apkInstall\">Install on the frame</button> '"
-                + "+'<button id=\"apkReset\">Discard staged</button></p>';"
-                + "document.getElementById('apkStatus').innerHTML=h;"
-                + "document.getElementById('apkInstall').onclick=function(){ctrl('install-staged');};"
-                + "document.getElementById('apkReset').onclick=function(){ctrl('update-reset');};}"
-                + "function uploadApk(){"
-                + "var f=document.getElementById('apkFile').files[0];"
-                + "if(!f){alert('Choose an APK file first.');return;}"
-                + "var t=(document.getElementById('cfgToken').value||'').trim();"
-                + "if(!t){try{t=localStorage.getItem('eo1.cfg.token')||'';}catch(e){}}"
-                + "if(!t){alert('Enter the configuration token first (options dialog on the frame).');return;}"
-                + "var fd=new FormData();fd.append('file',f);"
-                + "document.getElementById('apkStatus').innerHTML='Uploading...';"
-                + "fetch('/update?token='+encodeURIComponent(t),{method:'POST',body:fd})"
-                + ".then(function(r){return r.json();})"
-                + ".then(function(j){"
-                + "document.getElementById('apkFile').value='';"
-                + "if(j.ok){stagedBlock(j.sha256,j.sizeBytes);}"
-                + "else if(j.reason=='staging-queued'){"
-                + "document.getElementById('apkStatus').innerHTML='Not refused - your file is kept and is"
-                + " queued for verification and staging, which can still reject it. Check /logs and the"
-                + " update state for the outcome; do not upload again.';}"
-                + "else{document.getElementById('apkStatus').innerHTML='Rejected: '+j.reason;}})"
-                + ".catch(function(e){document.getElementById('apkStatus').innerHTML='Upload failed: '+e;});}"
-                + "(function(){"
-                + "fetch('/state')"
-                + ".then(function(r){return r.json();})"
-                + ".then(function(j){"
-                + "var u=j&&j.update;"
-                + "if(u&&u.stagedApk&&u.stagedApk.present&&u.stagedSha256){"
-                + "stagedBlock(u.stagedSha256,u.stagedApk.bytes);}})"
-                + ".catch(function(){});"
-                + "})();";
-    }
-
-    private String renderLogsPage() {
-        return "<!doctype html><meta charset=\"utf-8\"><title>"
-                + deviceNamePrefixHtml(deviceName())
-                + escapeHtml(controller.platform())
-                + " logs</title>"
-                + "<style>body{font:12px monospace;background:#111;color:#eee;padding:8px}"
-                + "a{color:#8cf}</style>"
-                + "<p><a href=\"/\">back</a> · <a href=\"/log/file?lines=500\">raw file</a></p>"
-                + "<pre id=\"logs\"></pre>"
-                + "<script>async function poll(){try{const r=await fetch('/log.json?lines=300');"
-                + "const j=await r.json();document.getElementById('logs').textContent=j.map(e=>e.ts+' '+e.level+' ['+e.tag+'] '+e.msg).join('\\n');}"
-                + "catch(e){}}poll();setInterval(poll,3000);</script>";
-    }
-
-    /** One line above the fold when this frame is holding crash reports. */
-    /**
-     * The {@code /reports} page: every diagnostics report the frame has kept, with what made it write
-     * each one. Same shape as {@code /crashes} — server-rendered, plain reload link — because this
-     * store only changes when the ladder reaches its last rung or someone presses the button.
-     */
-    private String renderReportsPage() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("<!doctype html><meta charset=\"utf-8\"><title>")
-                .append(deviceNamePrefixHtml(deviceName()))
-                .append(escapeHtml(controller.platform())).append(" diagnostics reports</title>")
-                .append("<style>body{font:12px monospace;background:#111;color:#eee;padding:8px}")
-                .append("table{border-collapse:collapse}td,th{padding:3px 8px;text-align:left}")
-                .append("a{color:#8cf}button{font:11px monospace}</style>")
-                .append("<p><a href=\"/\">back</a> · <a href=\"/reports.json\">json</a> · ")
-                .append("<a href=\"/reports\">reload</a></p>");
-
-        DiagnosticsReport.Info[] reports;
-        try {
-            reports = controller.listReports();
-        } catch (Throwable t) {
-            sb.append("<p>report store unreadable: ").append(escapeHtml(String.valueOf(t)))
-                    .append("</p>");
-            return sb.toString();
-        }
-        if (reports.length == 0) {
-            sb.append("<p>no diagnostics reports stored. The frame writes one when the kiosk watchdog")
-                    .append(" reaches its reboot rung (whether or not the reboot was allowed), when its main")
-                    .append(" thread stops running, and when")
-                    .append(" the button on the <a href=\"/\">landing page</a> is pressed. Reports are")
-                    .append(" kept for 30 days, or until the store passes 8 MB or 40 files, and the")
-                    .append(" newest non-manual one is always kept.</p>");
-            return sb.toString();
-        }
-        sb.append("<p>").append(reports.length)
-                .append(" report(s). A <code>-reboot-</code> name means the frame was about to reboot")
-                .append(" itself; <code>-exhausted-</code> means it reached that rung and was not")
-                .append(" allowed to, or adbd refused; <code>-mainloop-</code> means the main thread")
-                .append(" stopped running and was written up <em>before</em> the recovery that would")
-                .append(" have destroyed the evidence; <code>-manual-</code> means someone asked.")
-                .append("</p>");
-        sb.append("<table><tr><th>When</th><th>Trigger</th><th>Reason</th><th>Size</th>")
-                .append("<th>Build</th><th></th><th></th></tr>");
-        for (DiagnosticsReport.Info r : reports) {
-            String href = "/report/" + escapeHtml(urlEncode(r.name));
-            sb.append("<tr><td>").append(escapeHtml(DiagnosticsReport.localTime(r.epochMillis)))
-                    .append("</td>")
-                    .append("<td>").append(escapeHtml(r.trigger)).append("</td>")
-                    .append("<td>").append(escapeHtml(r.reason == null ? r.name : r.reason))
-                    .append("</td>")
-                    .append("<td>").append(r.sizeBytes / 1024L).append(" KB</td>")
-                    .append("<td>").append(r.versionCode).append("</td>")
-                    .append("<td><a href=\"").append(href).append("\" download>Download</a></td>")
-                    .append("<td><button onclick=\"delReport('")
-                    .append(escapeHtmlJs(urlEncode(r.name))).append("')\">Delete</button></td>")
-                    .append("</tr>");
-        }
-        sb.append("</table>");
-        sb.append("<script>function delReport(n){if(!confirm('Delete '+n+'?'))return;")
-                .append("fetch('/report/'+n+'/delete',{method:'POST'}).then(r=>r.json())")
-                .append(".then(function(){location.reload();});}</script>");
-        return sb.toString();
-    }
-
     /** The {@code /reports.json} listing: what the names carry, plus each one's header {@code Reason}. */
     private String renderReportListJson() {
         JsonArray arr = new JsonArray();
@@ -2055,78 +1491,6 @@ public class WebServer {
             arr.add(o);
         }
         return arr.toString();
-    }
-
-    private String crashNotice() {
-        try {
-            // stats(), not listCrashDumps(): the notice needs a count and a timestamp, both of which
-            // are in the file names. Reading the store's headers here would open every report on
-            // every load of the landing page, on a device slow enough to feel it.
-            CrashStore.Stats stats = CrashStore.stats(controller.crashDir());
-            if (stats.count == 0) {
-                return null;
-            }
-            return stats.count + " crash report(s) stored, most recent "
-                    + escapeHtml(CrashStore.localTime(stats.lastAtMs))
-                    + " &mdash; see <a href=\"/crashes\">crashes</a>.";
-        } catch (Throwable t) {
-            return null;
-        }
-    }
-
-    /**
-     * The {@code /crashes} page. Server-rendered with a plain reload link rather than the {@code
-     * /logs} page's 3 s polling: the store only changes when a process dies or one starts.
-     */
-    private String renderCrashesPage() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("<!doctype html><meta charset=\"utf-8\"><title>")
-                .append(deviceNamePrefixHtml(deviceName()))
-                .append(escapeHtml(controller.platform())).append(" crashes</title>")
-                .append("<style>body{font:12px monospace;background:#111;color:#eee;padding:8px}")
-                .append("table{border-collapse:collapse}td,th{padding:3px 8px;text-align:left}")
-                .append("a{color:#8cf}button{font:11px monospace}</style>")
-                .append("<p><a href=\"/\">back</a> · <a href=\"/crash.json\">json</a> · ")
-                .append("<a href=\"/crashes\">reload</a></p>");
-
-        CrashStore.Info[] dumps;
-        try {
-            dumps = controller.listCrashDumps();
-        } catch (Throwable t) {
-            // A listing that cannot be read must still answer 200, not wedge this thread.
-            sb.append("<p>crash store unreadable: ").append(escapeHtml(String.valueOf(t))).append("</p>");
-            return sb.toString();
-        }
-        if (dumps.length == 0) {
-            sb.append("<p>no crash reports stored. Reports are kept for 14 days, or until the store ")
-                    .append("passes 4 MB.<br>Native and ANR captures are scraped at startup — ")
-                    .append("<a href=\"/state\">/state</a> reports whether each source was readable.</p>");
-            return sb.toString();
-        }
-        sb.append("<p>").append(dumps.length)
-                .append(" report(s). A release trace is obfuscated: retrace it against ")
-                .append("<code>mapping-&lt;versionCode&gt;.txt.gz</code>, archived beside the APK.")
-                .append("</p>");
-        sb.append("<table><tr><th>When</th><th>Kind</th><th>Exception / source</th>")
-                .append("<th>Size</th><th>Mapping</th><th></th><th></th></tr>");
-        for (CrashStore.Info d : dumps) {
-            String href = "/crash/" + escapeHtml(urlEncode(d.name));
-            sb.append("<tr><td>").append(escapeHtml(CrashStore.localTime(d.epochMillis))).append("</td>")
-                    .append("<td>").append(escapeHtml(d.kind)).append("</td>")
-                    .append("<td>").append(escapeHtml(d.exception != null ? d.exception : d.name))
-                    .append("</td>")
-                    .append("<td>").append(d.sizeBytes / 1024L).append(" KB</td>")
-                    .append("<td>mapping-").append(d.versionCode).append(".txt.gz</td>")
-                    .append("<td><a href=\"").append(href).append("\">Download</a></td>")
-                    .append("<td><button onclick=\"del('")
-                    .append(escapeHtmlJs(urlEncode(d.name))).append("')\">Delete</button></td>")
-                    .append("</tr>");
-        }
-        sb.append("</table>");
-        sb.append("<script>function del(n){if(!confirm('Delete crash report '+n+'?'))return;")
-                .append("fetch('/crash/'+encodeURIComponent(n)+'/delete',{method:'POST'})")
-                .append(".then(function(){location.reload();});}</script>");
-        return sb.toString();
     }
 
     private String renderCrashListJson() {
@@ -2241,10 +1605,6 @@ public class WebServer {
         return sb.toString();
     }
 
-    // Escape for inside a single-quoted JS string.
-    private static String escapeHtmlJs(String s) {
-        return escapeHtml(s).replace("'", "&#39;");
-    }
 
     private static Map<String, String> parseQuery(String query) {
         Map<String, String> m = new HashMap<String, String>();
@@ -2336,12 +1696,23 @@ public class WebServer {
         send(os, status, "application/json", body.toString());
     }
 
+    /** Streams a file as a download — the crash and report bodies, which nobody previews inline. */
     private void streamFile(OutputStream os, File f, String contentType) throws IOException {
+        streamFile(os, f, contentType, f.getName());
+    }
+
+    /**
+     * @param attachmentName the name to offer as a download, or {@code null} to let the browser render
+     *        the bytes itself. An upload served inline is what makes a preview of the last photo
+     *        possible; {@code ?dl=1} on the page's Save buttons asks for the attachment form back.
+     */
+    private void streamFile(OutputStream os, File f, String contentType, String attachmentName)
+            throws IOException {
         // Open before sending headers so a concurrently-deleted file yields a clean 500
         // instead of a 200 head followed by a failed body.
         FileInputStream in = new FileInputStream(f);
         long len = f.length();
-        writeHead(os, 200, contentType, len, f.getName());
+        writeHead(os, 200, contentType, len, attachmentName);
         try {
             byte[] buf = new byte[16384];
             int n;
@@ -2356,28 +1727,67 @@ public class WebServer {
 
     private void writeHead(OutputStream os, int status, String contentType, long contentLength)
             throws IOException {
-        writeHead(os, status, contentType, contentLength, null);
+        writeHead(os, status, contentType, contentLength, null, null);
     }
 
     private void writeHead(OutputStream os, int status, String contentType, long contentLength,
             String attachmentName) throws IOException {
+        writeHead(os, status, contentType, contentLength, attachmentName, null);
+    }
+
+    /**
+     * @param etag sets the validator and, with it, {@code Cache-Control: no-cache} — the bundled UI is
+     *        revalidated on every load rather than trusted for a TTL, because this server has no way to
+     *        invalidate a URL it never versioned, and a page cached for an hour would survive the update
+     *        that changed it. Revalidation costs an empty {@code 304}.
+     */
+    private void writeHead(OutputStream os, int status, String contentType, long contentLength,
+            String attachmentName, String etag) throws IOException {
         StringBuilder head = new StringBuilder();
         head.append("HTTP/1.1 ").append(status).append(' ').append(statusText(status)).append("\r\n");
         head.append("Content-Type: ").append(contentType).append("\r\n");
         head.append("Content-Length: ").append(contentLength).append("\r\n");
+        // Every response, not just the file routes. This server hands out bytes it did not produce —
+        // uploaded media, crash bodies, a configuration document — on the same origin as the page that
+        // keeps the configuration token, and an unmapped extension arrives as application/octet-stream,
+        // which is the type a browser will guess at. Refusing to guess is the cheaper guarantee than
+        // proving every content-type mapping stays un-sniffable forever.
+        head.append("X-Content-Type-Options: nosniff\r\n");
         if (attachmentName != null) {
             head.append("Content-Disposition: attachment; filename=\"").append(escapeHtml(attachmentName))
                     .append("\"\r\n");
+        }
+        if (etag != null) {
+            head.append("ETag: ").append(etag).append("\r\n");
+            head.append("Cache-Control: no-cache\r\n");
         }
         head.append("Connection: close\r\n");
         head.append("\r\n");
         os.write(head.toString().getBytes(UTF_8));
     }
 
+    /**
+     * A {@code 304} carries no body and — unlike every other response here — no {@code Content-Type} or
+     * {@code Content-Length}: a zero length on a 200 is a fact about an empty document, and on a 304 it
+     * would read as one.
+     */
+    private void writeNotModified(OutputStream os, String etag) throws IOException {
+        StringBuilder head = new StringBuilder();
+        head.append("HTTP/1.1 304 ").append(statusText(304)).append("\r\n");
+        head.append("ETag: ").append(etag).append("\r\n");
+        head.append("Cache-Control: no-cache\r\n");
+        head.append("Connection: close\r\n");
+        head.append("\r\n");
+        os.write(head.toString().getBytes(UTF_8));
+        os.flush();
+    }
+
     private static String statusText(int status) {
         switch (status) {
             case 200:
                 return "OK";
+            case 304:
+                return "Not Modified";
             case 400:
                 return "Bad Request";
             case 403:

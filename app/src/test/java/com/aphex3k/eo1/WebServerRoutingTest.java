@@ -6,58 +6,173 @@ import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
+/**
+ * What this server does with a request line, and what it must refuse.
+ *
+ * <p><b>What changed and why this file shrank.</b> The page used to be Java string literals, so most of
+ * this file asserted on fragments of the page — that a {@code js} blob contained {@code '/fontscale?token='},
+ * that a heading template closed its tag, that a {@code collectCfg()} re-read a field its renderer drew.
+ * Those assertions were about the concatenation rather than the program: a blob could contain the literal
+ * and still call a route that does not exist, and a heading could escape nothing while the name was
+ * printed by a different method. The page is now a real file under {@code app/src/main/assets/web/}, so
+ * the page half of the contract moved to {@link WebUiContractTest}, which reads that file and drives the
+ * literals through the real {@link #route}. What stays here is everything that is a server rule and does
+ * not depend on the page at all: the routing table, the method gate, the token comparison, the
+ * same-origin matrix, and the content types.
+ *
+ * <p>The structural tests at the bottom ({@link #everyDestructiveRouteRefusesCrossOrigin},
+ * {@link #noDestructiveRouteIsMissingFromTheGateTable}) exist because the interesting half of a gate is
+ * not the predicate — {@link #WebServer#configWriteAllowed} is a pure function and is trivially correct — it is
+ * <em>which handlers call it, and before doing the thing</em>. That is only visible in the dispatch, and
+ * the failure is not subtle: a provenance check placed after the side effect answers 403 and deletes the
+ * file anyway, and a fourth delete route added beside three gated ones looks like a finished change.
+ * {@code /files/<name>/delete} gained its check in this change for exactly that reason — it had been the
+ * one destructive route with neither a token nor a provenance check, which
+ * {@code docs/WEBSERVER.md} recorded as an asymmetry until the phone page put a Delete button on every
+ * row.
+ */
 public class WebServerRoutingTest {
 
+    private static final String WEBSERVER_JAVA = "app/src/main/java/com/aphex3k/eo1/WebServer.java";
+
+    // ------------------------------------------------------------------ routing table
+
+    /**
+     * The shell is one page now, so the three URLs that used to be three server-rendered pages are the
+     * same route as {@code /}. They still have to route: the page opens the Diagnostics view from
+     * {@code location.pathname}, and a bookmark or a link out of {@code docs/WEBSERVER.md} that stopped
+     * resolving would land on a 404 with nothing on the frame to explain it.
+     */
     @Test
-    public void indexRoutes() {
-        assertEquals("index", WebServer.route("GET", "/"));
-        assertEquals("index", WebServer.route("GET", "/index.html"));
+    public void theShellOwnsEveryPageUrl() {
+        assertEquals("uiShell", WebServer.route("GET", "/"));
+        assertEquals("uiShell", WebServer.route("GET", "/index.html"));
+        assertEquals("uiShell", WebServer.route("GET", "/logs"));
+        assertEquals("uiShell", WebServer.route("GET", "/crashes"));
+        assertEquals("uiShell", WebServer.route("GET", "/reports"));
+        // The shell answers, it does not redirect — a redirect would be a second request for a frame
+        // whose page is already deciding which view to open.
+        assertEquals("uiShell", WebServer.route("POST", "/index.html"));
     }
 
+    /**
+     * The UI's own two files are a closed allowlist, not a directory. Pinning the exact names, and that
+     * nothing else in that shape resolves, is what keeps {@code WebAssets} an allowlist rather than a
+     * prefix: {@code /app.css/../configuration.json} must be unknown because the router never looks
+     * inside a path.
+     */
     @Test
-    public void stateAndLogsRoutes() {
+    public void theUiAssetsAreNamedNotServedFromAPrefix() {
+        assertEquals("uiAsset", WebServer.route("GET", "/app.css"));
+        assertEquals("uiAsset", WebServer.route("GET", "/app.js"));
+        assertEquals("unknown", WebServer.route("GET", "/app.css.map"));
+        assertEquals("unknown", WebServer.route("GET", "/web/app.js"));
+        assertEquals("unknown", WebServer.route("GET", "/app.css/../configuration.json"));
+        assertEquals("unknown", WebServer.route("GET", "/assets/app.js"));
+    }
+
+    /**
+     * {@code /boot} is the page's ungated first read — its own etag, the upload caps, whether a token is
+     * expected. It must be reachable before anything else, which is why it is not behind the config gate.
+     */
+    @Test
+    public void bootIsItsOwnRouteAndNotPartOfTheShell() {
+        assertEquals("boot", WebServer.route("GET", "/boot"));
+        assertEquals("boot", WebServer.route("POST", "/boot"));
+        assertEquals("unknown", WebServer.route("GET", "/boot.json"));
+        assertEquals("unknown", WebServer.route("GET", "/boo"));
+    }
+
+    /**
+     * The raw endpoints the shell replaced are unchanged, and stay the way to read this frame from a
+     * script. If one of these ever became part of the shell, {@code curl http frame/log.json} would get
+     * HTML and a monitoring script would report success while showing nothing.
+     */
+    @Test
+    public void theScriptFacingEndpointsStillAnswerThemselves() {
         assertEquals("state", WebServer.route("GET", "/state"));
-        assertEquals("logsPage", WebServer.route("GET", "/logs"));
         assertEquals("logJson", WebServer.route("GET", "/log.json"));
         assertEquals("logFile", WebServer.route("GET", "/log/file"));
+        assertEquals("fileList", WebServer.route("GET", "/files"));
+        assertEquals("crashJson", WebServer.route("GET", "/crash.json"));
+        assertEquals("reportJson", WebServer.route("GET", "/reports.json"));
+        assertEquals("reportCapture", WebServer.route("POST", "/reports/capture"));
+        assertEquals("health", WebServer.route("GET", "/health"));
     }
 
+    /**
+     * The three file families are prefix routes, and the exact matches win over them. The pair worth
+     * pinning is {@code /crash.json} against {@code /crash/} and {@code /reports/capture} against
+     * {@code /report/}: both are the same letters with one character moved, and if a prefix were tested
+     * first the listing or the capture would be served as a file name — {@code route()} would answer for
+     * a path no store can name.
+     */
     @Test
-    public void fileRoutes() {
-        assertEquals("fileList", WebServer.route("GET", "/files"));
+    public void fileFamiliesArePrefixesAndExactMatchesWin() {
         assertEquals("fileGet", WebServer.route("GET", "/files/photo.jpg"));
         assertEquals("fileGet", WebServer.route("GET", "/files/some%20name.mp4"));
         assertEquals("fileDelete", WebServer.route("DELETE", "/files/photo.jpg/delete"));
         assertEquals("fileDelete", WebServer.route("POST", "/files/photo.jpg/delete"));
-    }
 
-    @Test
-    public void crashRoutes() {
-        assertEquals("crashesPage", WebServer.route("GET", "/crashes"));
         assertEquals("crashJson", WebServer.route("GET", "/crash.json"));
         assertEquals("crashGet", WebServer.route("GET", "/crash/crash-1-a-java-9.txt"));
         assertEquals("crashGet", WebServer.route("GET", "/crash/crash-1-a-java-9.txt%20"));
         assertEquals("crashDelete", WebServer.route("DELETE", "/crash/crash-1-a-java-9.txt/delete"));
         assertEquals("crashDelete", WebServer.route("POST", "/crash/crash-1-a-java-9.txt/delete"));
-        // The exact matches must win over the /crash/ prefix.
-        assertEquals("crashJson", WebServer.route("GET", "/crash.json"));
+
+        assertEquals("reportJson", WebServer.route("GET", "/reports.json"));
+        assertEquals("reportCapture", WebServer.route("POST", "/reports/capture"));
+        assertEquals("reportGet", WebServer.route("GET", "/report/report-1794-reboot-21.txt"));
+        assertEquals("reportDelete",
+                WebServer.route("POST", "/report/report-1794-reboot-21.txt/delete"));
+
+        // The listing pages' namespace does not leak into the file families.
         assertEquals("unknown", WebServer.route("GET", "/crash"));
         assertEquals("unknown", WebServer.route("GET", "/crashes/extra"));
+        assertEquals("unknown", WebServer.route("GET", "/report"));
+        assertEquals("unknown", WebServer.route("GET", "/reports/extra"));
+        // A bare /files is the listing, not a prefix hit: the exact match sits above the prefix branch.
+        assertEquals("fileList", WebServer.route("GET", "/files"));
     }
 
+    /**
+     * {@code route()} classifies by path only, for every method: the verb gate lives in the dispatch, and
+     * both halves are asserted here and at {@link #adminActionsArePostOnly}. A route key that quietly
+     * became method-sensitive would break {@code WebUiContractTest}'s inventory (which asks {@code route}
+     * about GET for everything) rather than fail loudly, so the indifference is pinned on the write
+     * routes, where it is surprising.
+     */
     @Test
-    public void uploadControlHealthRoutes() {
+    public void routingIgnoresTheMethodAndUnknownMeansUnknown() {
+        assertEquals("unknown", WebServer.route("GET", "/nope"));
+        assertEquals("unknown", WebServer.route("GET", null));
+        assertEquals("unknown", WebServer.route("GET", "/filez"));
+        assertEquals("state", WebServer.route("PATCH", "/state"));
+
         assertEquals("upload", WebServer.route("POST", "/upload"));
+        assertEquals("upload", WebServer.route("GET", "/upload"));
+        assertEquals("update", WebServer.route("POST", "/update"));
+        assertEquals("update", WebServer.route("GET", "/update"));
         assertEquals("control", WebServer.route("GET", "/control"));
         assertEquals("control", WebServer.route("POST", "/control"));
-        assertEquals("health", WebServer.route("GET", "/health"));
-    }
-
-    @Test
-    public void configRoutes() {
+        assertEquals("deviceName", WebServer.route("POST", "/devicename"));
+        assertEquals("deviceName", WebServer.route("GET", "/devicename"));
+        // The font-scale write is its own endpoint under the same gate as the device name, not a
+        // /control action: /control is reachable without the token, and a change that persists is
+        // exactly what that endpoint was narrowed away from.
+        assertEquals("fontScale", WebServer.route("POST", "/fontscale"));
+        assertEquals("fontScale", WebServer.route("GET", "/fontscale"));
+        assertEquals("unknown", WebServer.route("GET", "/font-scale"));
         assertEquals("config", WebServer.route("GET", "/config"));
         assertEquals("config", WebServer.route("POST", "/config"));
         assertEquals("configDownload", WebServer.route("GET", "/config/download"));
@@ -65,46 +180,20 @@ public class WebServerRoutingTest {
     }
 
     /**
-     * The font-scale write is its own endpoint under the same trusted-network + token gate as the device
-     * name, not a {@code /control} action: {@code /control} is reachable without the token, and a change
-     * that persists and outlives the request is exactly what that endpoint was narrowed away from.
+     * A removal request is destructive and changes what the frame displays, so it is reachable only by
+     * POST. The routing table deliberately maps the path for every method and the handler enforces the
+     * verb — pinning both halves, because a route that silently answered GET would let any page the
+     * operator visits delete the library through an {@code <img>} tag. Its enforcement half is
+     * {@link #everyDestructiveRouteRefusesCrossOrigin}.
      */
     @Test
-    public void fontScaleRoute() {
-        assertEquals("fontScale", WebServer.route("POST", "/fontscale"));
-        // route() classifies by path only; dispatch() answers 405 for the GET, as it does for /devicename.
-        assertEquals("fontScale", WebServer.route("GET", "/fontscale"));
-        assertEquals("unknown", WebServer.route("GET", "/font-scale"));
+    public void forgetIsRoutedForBothMethodsAndEnforcedInHandler() {
+        assertEquals("forgetMedia", WebServer.route("POST", "/forget"));
+        assertEquals("forgetMedia", WebServer.route("GET", "/forget"));
+        assertEquals("forgetMedia", WebServer.route("DELETE", "/forget"));
     }
 
-    /** The write must be a POST to the gated endpoint with the same remembered token as /config. */
-    @Test
-    public void fontScaleJsUsesTheGatedEndpointAndSharedToken() {
-        String js = WebServer.fontScaleSectionJs();
-        assertTrue(js.contains("'/fontscale?token='"));
-        assertTrue(js.contains("method:'POST'"));
-        assertTrue("must fall back to the remembered token, not demand re-typing",
-                js.contains("eo1.cfg.token"));
-        assertTrue("the value travels in the body, not the query string", js.contains("body:v"));
-        assertTrue("a refused request has to be reported as the value now in effect, not the one sent",
-                js.contains("requestedPercent"));
-    }
-
-    @Test
-    public void updateRoute() {
-        // route() classifies by path only; the POST-only gate lives in dispatch().
-        assertEquals("update", WebServer.route("POST", "/update"));
-        assertEquals("update", WebServer.route("GET", "/update"));
-    }
-
-    @Test
-    public void unknownRoutes() {
-        // route() classifies by path only; method enforcement happens in dispatch().
-        assertEquals("unknown", WebServer.route("GET", "/nope"));
-        assertEquals("unknown", WebServer.route("GET", null));
-        assertEquals("unknown", WebServer.route("GET", "/filez"));
-        assertEquals("state", WebServer.route("PATCH", "/state"));
-    }
+    // ------------------------------------------------------------------ method and token gates
 
     @Test
     public void adminActionsArePostOnly() {
@@ -113,6 +202,12 @@ public class WebServerRoutingTest {
         // Forcing a watchdog rung can reboot the device, so it may not be GET-reachable either.
         assertTrue(WebServer.controlAllows("POST", "watchdog"));
         assertFalse(WebServer.controlAllows("GET", "watchdog"));
+        // brightness walks the backlight step and persists it, so a cross-origin
+        // <img src="/control?action=brightness"> from any page the operator visits would dim a frame
+        // for good. It is on every build, not just debug ones, which is why it is named here beside the
+        // two debug-only actions.
+        assertTrue(WebServer.controlAllows("POST", "brightness"));
+        assertFalse(WebServer.controlAllows("GET", "brightness"));
         // Every other action keeps its existing GET/POST behavior — including the by-ID display,
         // which only ever names an asset this frame's rotation already holds, so its debug-build
         // gate is its whole boundary.
@@ -183,6 +278,185 @@ public class WebServerRoutingTest {
                 "origin", "http://192.168.1.50:8080"), 8080));
     }
 
+    // --------------------------------------------------- gate placement inside the dispatch
+
+    /**
+     * One row per state-changing route: the key {@link WebServer#route} gives it, the call that does the
+     * damage, and the request verbs the handler must accept. The list is the {@code docs/WEBSERVER.md}
+     * route table's "gated" column in code.
+     */
+    private static final String[][] SAME_ORIGIN_ROUTES = {
+        {"fileDelete", "controller.deleteUploadedFile(", "DELETE", "POST"},
+        {"crashDelete", "controller.deleteCrashDump(", "DELETE", "POST"},
+        {"reportDelete", "controller.deleteReport(", "DELETE", "POST"},
+        {"reportCapture", "controller.captureReport(", "POST"},
+        {"update", "handleUpdateUpload(", "POST"},
+        {"config", "handleConfigPost(", "POST"},
+        {"configImport", "handleConfigPost(", "POST"},
+        {"deviceName", "handleDeviceNamePost(", "POST"},
+        {"fontScale", "handleFontScalePost(", "POST"},
+        {"forgetMedia", "handleForgetPost(", "POST"},
+    };
+
+    /**
+     * Routes behind the configuration token as well as the provenance check, each with the call in its
+     * handler that the token is the permission for.
+     *
+     * <p>Two rows name two anchors, and both are needed: {@code config}'s GET half discloses the
+     * credentials through {@code configJson()} whether or not anyone ever POSTs, and
+     * {@code configDownload}'s whole purpose is to put that same document on the wire — its disclosure
+     * rung is {@code configJson()} feeding {@code writeHead()}, not a handler method with the route's name
+     * on it. A row with no anchor would be the test this table replaces.
+     */
+    private static final String[][] TOKEN_GATED_ROUTES = {
+        {"update", "handleUpdateUpload("},
+        {"config", "configJson(", "handleConfigPost("},
+        {"configImport", "handleConfigPost("},
+        {"configDownload", "configJson(", "writeHead("},
+        {"deviceName", "handleDeviceNamePost("},
+        {"fontScale", "handleFontScalePost("},
+        {"forgetMedia", "handleForgetPost("},
+    };
+
+    /**
+     * Every state-changing handler must consult {@link #WebServer#configWriteAllowed}, and must do it
+     * <em>and return</em> before the call that acts.
+     *
+     * <p>Three failures, none of which a unit test of {@link #WebServer#configWriteAllowed} can see, because the
+     * predicate is fine in all of them:
+     * <ul>
+     *   <li><b>No call at all.</b> {@code /files/<name>/delete} was this row for its whole life: the only
+     *       destructive route with neither a token nor a provenance check, so a plain cross-origin form
+     *       could remove an operator's photograph while the crash-report delete a few lines below was
+     *       refused. The asymmetry is what {@code docs/WEBSERVER.md} recorded, and it took the phone
+     *       page — a Delete button on every row of a library — to make it unacceptable.</li>
+     *   <li><b>A refusal that falls through.</b> {@code if (!configWriteAllowed(…)) sendJson(403);} with
+     *       no {@code return;} answers 403 <em>and performs the action</em>. It looks gated in review and
+     *       in the access log.</li>
+     *   <li><b>A second authority.</b> A handler that compares {@code Origin} to {@code Host} by hand
+     *       passes the request through a rule the shared predicate would refuse, and the shared one drifts
+     *       because nothing enforces it any more — this repo's "a second authority is how the first one
+     *       got missed".</li>
+     * </ul>
+     */
+    @Test
+    public void everyDestructiveRouteRefusesCrossOrigin() {
+        String src = readWebServer();
+        for (String[] row : SAME_ORIGIN_ROUTES) {
+            String key = row[0];
+            String action = row[1];
+            String body = handlerBody(src, key);
+            int gate = body.indexOf("configWriteAllowed(");
+            assertTrue("case \"" + key + "\" never calls configWriteAllowed(). It changes state, and a"
+                    + " cross-origin form (or the kiosk WebView rendering an arbitrary LAN page) is a"
+                    + " simple POST away.", gate >= 0);
+            int actionAt = body.indexOf(action);
+            assertTrue("case \"" + key + "\" no longer performs its action via " + action
+                    + " — the gate is asserted against a call that is gone, so re-read this row.",
+                    actionAt >= 0);
+            assertTrue("case \"" + key + "\" checks provenance AFTER " + action
+                    + ": the 403 would be honest and the damage already done.",
+                    gate < actionAt);
+            assertTrue("case \"" + key + "\" rejects a cross-origin request but does not return before"
+                    + " " + action + " — the response says no and the frame does it anyway.",
+                    body.indexOf("return;", gate) >= 0 && body.indexOf("return;", gate) < actionAt);
+            for (int v = 2; v < row.length; v++) {
+                String verb = "\"" + row[v] + "\"";
+                int verbAt = body.indexOf(verb);
+                assertTrue("case \"" + key + "\" must test the \"" + row[v] + "\" verb: a destructive"
+                        + " route reachable by GET is deletable by an <img> tag", verbAt >= 0);
+                assertTrue("case \"" + key + "\" tests its verbs after acting; the method check belongs"
+                        + " first so a wrong verb costs nothing", verbAt < actionAt);
+            }
+        }
+    }
+
+    /**
+     * The gate table must cover every destructive route, not just the ones anyone remembered. This walks
+     * the dispatch for calls that remove something ({@code controller.delete…}) and requires each one's
+     * route key to be a row above.
+     *
+     * <p>The failure is the ordinary one: a fifth store gets an evidence-delete route, the three existing
+     * deletes are gated so the change reads as consistent, and nobody notices the new one is not. The
+     * floor assertion is here for the mirror failure — every delete renamed to something else would
+     * otherwise make this test pass by finding nothing.
+     */
+    @Test
+    public void noDestructiveRouteIsMissingFromTheGateTable() {
+        String src = readWebServer();
+        Set<String> tabled = new HashSet<String>();
+        for (String[] row : SAME_ORIGIN_ROUTES) {
+            tabled.add(row[0]);
+        }
+        Set<String> destructive = new HashSet<String>();
+        int at = 0;
+        while (true) {
+            at = src.indexOf("controller.delete", at);
+            if (at < 0) {
+                break;
+            }
+            destructive.add(enclosingCaseKey(src, at));
+            at += "controller.delete".length();
+        }
+        assertTrue("found no destructive controller call at all — the dispatch was rewritten and this"
+                + " table is now asserting nothing. Re-read the handlers.", destructive.size() >= 3);
+        for (String key : destructive) {
+            assertTrue("a delete route (" + key + ") is not in SAME_ORIGIN_ROUTES, so nothing checks"
+                    + " that it refuses a cross-origin request", tabled.contains(key));
+        }
+    }
+
+    /**
+     * The credential- and configuration-changing routes sit behind the configuration token too, ahead of
+     * the action, and <em>return</em> when it refuses. {@code /config} is the whole device configuration
+     * with credentials in it, and {@code /forget} is a service's removal request; a provenance check alone
+     * would let any page the frame's own kiosk WebView renders do both, since that page is same-origin by
+     * definition.
+     *
+     * <p><b>Position, not presence.</b> This test used to ask only whether {@code configGateError(}
+     * appeared somewhere in the case body, which is satisfied by a handler that imports the configuration,
+     * writes it back, and <em>then</em> asks for the token and answers 403. That handler passes every
+     * assertion this file had and is exactly the bug its sibling
+     * {@link #everyDestructiveRouteRefusesCrossOrigin} was written for — the sibling already compared
+     * positions for {@code configWriteAllowed}, so the asymmetry was visible from inside the same file. A
+     * refusal the frame acts through is not a gate in either direction: on {@code /config} it means the
+     * tokenless caller's POST was saved before being refused, and on {@code /forget} that the media is
+     * gone and the ToU obligation was discharged by a page nobody authorised.
+     *
+     * <p>Each row is checked three ways: the gate is called; a {@code return;} follows it and precedes
+     * every action anchor; and no action anchor precedes it.
+     */
+    @Test
+    public void tokenGatedRoutesAskForTheTokenBeforeActing() {
+        String src = readWebServer();
+        for (String[] row : TOKEN_GATED_ROUTES) {
+            String key = row[0];
+            String body = handlerBody(src, key);
+            int gate = body.indexOf("configGateError(");
+            assertTrue("case \"" + key + "\" no longer asks configGateError() — it is documented as"
+                    + " Trusted Network + token, and without it the same-origin check alone is the only"
+                    + " thing between a kiosk page and the device's credentials", gate >= 0);
+            int gateReturn = body.indexOf("return;", gate);
+            assertTrue("case \"" + key + "\" refuses on the token but never returns: the 403 is sent and"
+                    + " the handler carries on to the thing the token was supposed to authorise",
+                    gateReturn >= 0);
+            for (int i = 1; i < row.length; i++) {
+                String action = row[i];
+                int actionAt = body.indexOf(action);
+                assertTrue("case \"" + key + "\" no longer performs its action via " + action
+                        + " — the token gate is asserted against a call that is gone, so re-read this"
+                        + " row and name whatever does it now.", actionAt >= 0);
+                assertTrue("case \"" + key + "\" asks for the configuration token AFTER " + action
+                        + ": a caller with no token gets a refusal and a device that already changed"
+                        + " (or already disclosed its credentials).", gate < actionAt);
+                assertTrue("case \"" + key + "\" checks the token after " + action
+                        + " but its refusal does not return before it", gateReturn < actionAt);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ content types
+
     @Test
     public void contentTypeForTextAndMedia() {
         assertEquals("text/plain; charset=utf-8", WebServer.contentTypeFor("report.txt"));
@@ -190,122 +464,184 @@ public class WebServerRoutingTest {
         assertEquals("image/jpeg", WebServer.contentTypeFor("photo.jpg"));
         assertEquals("video/mp4", WebServer.contentTypeFor("clip.mp4"));
         assertEquals("application/octet-stream", WebServer.contentTypeFor("data.bin"));
+        assertEquals("application/octet-stream", WebServer.contentTypeFor("noextension"));
     }
 
     /**
-     * The config editor's {@code collectCfg()} rebuilds {@code backends} from what the rows render,
-     * so a field that renders but is not collected is silently deleted on the next save — which for
-     * a web row means losing its page URL. This guards the web branch through both halves.
+     * Nothing an upload can carry may become a document at this frame's origin. Three independent halves
+     * hold that, and this test names which failure each one prevents — because for a while the assertion
+     * was only the first half plus a sentence claiming {@code application/octet-stream} was the guarantee,
+     * and that sentence was false on its own.
+     *
+     * <p><b>(1) The extension table names no scriptable type.</b> The edit this catches is the reasonable
+     * one: adding {@code html} or {@code svg} to {@link WebServer#contentTypeFor} "so previews work", which
+     * would label attacker-chosen bytes as a document before any policy could object. Cheap, direct, and
+     * — on its own — not a defence, which is what the next two halves are for.
+     *
+     * <p><b>(2) A type the browser cannot preview is sent as an attachment.</b> {@code /files/<name>}
+     * decides inline-ness from the type it is about to emit and grants it only to {@code image/},
+     * {@code video/} and {@code text/}. Without this half, an unmapped or extension-less upload goes out
+     * as a bare {@code application/octet-stream} body at the frame's origin — and octet-stream is not
+     * "opaque bytes", it is the type browsers are documented to <em>guess</em> at, which is how HTML
+     * sniffing turns a {@code /files/payload} upload into a script next to the {@code localStorage}
+     * configuration token. {@code POST /upload} checks no token and no header by design, so the bytes
+     * arriving is not a signal anything authorised.
+     *
+     * <p><b>(3) Every response says {@code nosniff}.</b> The last line of defence, in the one place every
+     * response's head is formatted: it tells the browser to take the declared type as the answer, which is
+     * what makes half (2) a policy rather than a request. It is checked here because a header set in one
+     * append cannot be forgotten per-route and can only be removed wholesale — so its absence means
+     * someone decided to, and this test says out loud what that costs.
      */
     @Test
-    public void configEditorJsRoundTripsWebBackendRows() {
-        String js = WebServer.cfgSectionJs();
-        int renderAt = js.indexOf("function renderCfgBackends");
-        int collectAt = js.indexOf("function collectCfg");
-        assertTrue("render must branch on web rows",
-                js.indexOf("b.type==='immich'||b.type==='web'", renderAt) > renderAt);
-        assertTrue(renderAt >= 0 && collectAt > renderAt);
-
-        String collect = js.substring(collectAt);
-        assertTrue("collect must re-read the Enabled flag", collect.contains(".cfgEnabled"));
-        assertTrue("collect must re-read the page URL", collect.contains(".cfgHost"));
-        assertTrue("collect must keep web rows", collect.contains("b.type==='web'"));
-    }
-
-    @Test
-    public void configEditorJsAddsWebBackendsWithGeneratedIds() {
-        String js = WebServer.cfgSectionJs();
-        assertTrue("a new web entry must carry an id, the host field and an Enabled flag",
-                js.contains("{type:'web',id:nextBackendId('web'),host:'',enabled:true}"));
-    }
-
-    @Test
-    public void deviceNameRoute() {
-        // As everywhere else, route() classifies by path; the POST-only + token + same-origin
-        // enforcement happens in dispatch().
-        assertEquals("deviceName", WebServer.route("POST", "/devicename"));
-        assertEquals("deviceName", WebServer.route("GET", "/devicename"));
-    }
-
-    /** Unnamed must be byte-identical to the header this server produced before the field existed. */
-    @Test
-    public void unsetDeviceNameLeavesTheHeaderAlone() {
-        assertEquals("<!doctype html><meta charset=\"utf-8\"><title>EO2</title>",
-                WebServer.indexTitleHtml("EO2", ""));
-        assertEquals("<h1>EO2 frame @ 192.168.1.87 (port 8080)</h1>",
-                WebServer.indexHeadingHtml("EO2", "", "192.168.1.87", 8080));
-        // A controller that cannot reach its prefs reads as unnamed, never as the literal "null".
-        assertEquals(WebServer.indexTitleHtml("EO2", ""), WebServer.indexTitleHtml("EO2", null));
-        assertEquals(WebServer.indexHeadingHtml("EO2", "", "ip", 80),
-                WebServer.indexHeadingHtml("EO2", "   ", "ip", 80));
-    }
-
-    @Test
-    public void setDeviceNameLeadsBothHeaderForms() {
-        assertEquals("<!doctype html><meta charset=\"utf-8\"><title>Kitchen · EO2</title>",
-                WebServer.indexTitleHtml("EO2", "Kitchen"));
-        assertEquals("<h1>Kitchen · EO2 frame @ 192.168.1.87 (port 8080)</h1>",
-                WebServer.indexHeadingHtml("EO2", "Kitchen", "192.168.1.87", 8080));
-    }
-
-    /** The name is operator text rendered into a page: it may not open a tag or end an attribute. */
-    @Test
-    public void deviceNameCannotBreakOutOfTheHeader() {
-        String hostile = "</h1><script>alert(1)</script>";
-        String quoted = "a\"onload=\"alert(1)";
-        for (String name : new String[]{hostile, quoted}) {
-            String title = WebServer.indexTitleHtml("EO2", name);
-            String heading = WebServer.indexHeadingHtml("EO2", name, "ip", 80);
-            assertFalse("no script tag may survive", title.contains("<script")
-                    || heading.contains("<script"));
-            assertFalse("no tag may be closed early", heading.contains("</h1><"));
-            assertFalse("quotes must not terminate the attribute",
-                    title.substring(title.indexOf("<title>") + 7, title.indexOf("</title>")).contains("\""));
+    public void noUploadExtensionMapsToATypeABrowserExecutes() {
+        // (1) The table itself.
+        String[] scriptable = {"html", "htm", "xhtml", "xht", "svg", "xml", "js", "mhtml", "htc", "hta"};
+        for (String ext : scriptable) {
+            String type = WebServer.contentTypeFor("payload." + ext);
+            assertFalse("payload." + ext + " reports '" + type + "' — half (2) still attaches it, but a"
+                    + " named document type is one more route to the frame's origin that a later"
+                    + " 'preview this too' edit can reach",
+                    type.contains("html") || type.contains("svg") || type.contains("xml")
+                            || type.contains("javascript") || type.contains("ecmascript"));
+            assertEquals("payload." + ext + " must stay unmapped", "application/octet-stream", type);
         }
-        assertTrue(WebServer.indexHeadingHtml("EO2", hostile, "ip", 80).contains("&lt;script&gt;"));
+
+        // (2) fileGet: inline only for what a browser can render without interpreting it.
+        String fileGet = handlerBody(readWebServer(), "fileGet").replaceAll("\\s+", " ");
+        assertTrue("fileGet no longer derives previewability from the content type it is about to send"
+                        + " (image/, video/, text/ only). A hard-coded allowlist of extensions, or"
+                        + " inlining by default, re-opens the sniffing hole half (3) alone cannot close.",
+                fileGet.contains("boolean previewable = type.startsWith(\"image/\")"
+                        + " || type.startsWith(\"video/\") || type.startsWith(\"text/\")"));
+        int previewableAt = fileGet.indexOf("boolean previewable");
+        int streamAt = fileGet.indexOf("streamFile(");
+        assertTrue("the preview decision must be made before the bytes are streamed",
+                previewableAt >= 0 && previewableAt < streamAt);
+        assertTrue("the disposition argument must be conditioned on !previewable, so anything that is"
+                + " not previewable carries Content-Disposition: attachment (?dl=1 forces it for the"
+                + " rest) — found: " + fileGet.substring(streamAt,
+                        Math.min(fileGet.length(), streamAt + 220)),
+                fileGet.contains("(\"1\".equals(params.get(\"dl\")) || !previewable) ? f.getName() : null"));
+
+        // (3) writeHead: the header is appended, in live code, and outside every branch.
+        String head = writeHeadBody(readWebServer());
+        int nosniff = firstNosniffAppend(head);
+        assertTrue("writeHead no longer APPENDS X-Content-Type-Options: nosniff in a statement of its"
+                + " own — with it goes the guarantee that a browser takes the declared type as the"
+                + " answer, and octet-stream is exactly the type it then guesses at. A commented-out or"
+                + " moved append counts as gone here on purpose: \"temporarily\" is how a permanent"
+                + " removal starts, and this header has no second producer.", nosniff >= 0);
+        int optional = head.indexOf("if (attachmentName != null)");
+        assertTrue("writeHead no longer has the Content-Disposition branch this row compares against —"
+                + " re-read it and re-point this check at whatever makes a response optional now.",
+                optional >= 0);
+        assertTrue("nosniff must be emitted with the always-present headers, not after the optional"
+                + " ones: a response that carries a disposition but not nosniff is the one this"
+                + " protection exists for", nosniff < optional);
     }
 
-    /** The write must be a POST to the gated endpoint with the same remembered token as /config. */
-    @Test
-    public void deviceNameJsUsesTheGatedEndpointAndSharedToken() {
-        String js = WebServer.deviceNameSectionJs();
-        assertTrue(js.contains("'/devicename?token='"));
-        assertTrue(js.contains("method:'POST'"));
-        assertTrue("must fall back to the remembered token, not demand re-typing",
-                js.contains("eo1.cfg.token"));
-        assertTrue("the name travels in the body, not the query string",
-                js.contains("body:v"));
+    /** The body of the {@code writeHead} overload that formats a response head (not a delegating one). */
+    private static String writeHeadBody(String src) {
+        for (int at = src.indexOf("private void writeHead("); at >= 0;
+                at = src.indexOf("private void writeHead(", at + 1)) {
+            int brace = src.indexOf('{', at);
+            int end = src.indexOf("\n    }", brace);
+            String body = src.substring(at, end < 0 ? src.length() : end);
+            if (body.contains("HTTP/1.1 ")) {
+                return body;
+            }
+        }
+        throw new AssertionError("WebServer.java has no writeHead overload that formats a status line —"
+                + " the head is built somewhere else now, so every assertion about what every response"
+                + " carries is asserting nothing. Re-read the transport.");
     }
 
     /**
-     * The Control buttons reach {@code ctrl()} through inline {@code onclick}s, and a browser parses the whole
-     * {@code <script>} before running any of it — so one stray token leaves {@code ctrl} and {@code del}
-     * undefined on a page that still looks fine. A ")" in code position did exactly that to this notice, so
-     * the concatenation is pinned (the wording is not).
+     * Where {@code writeHead} appends the sniffing opt-out in <b>live code</b>: a statement that begins
+     * with the append. A plain {@code indexOf} on the header name would be satisfied by a commented-out
+     * one — which is the exact edit this must not survive, because a commented header is how "disable it
+     * for a moment while I debug the preview" reaches a shipped build, silently and with the test still
+     * green.
      */
-    @Test
-    public void indexControlJsKeepsTheStagedUpdateNoticeInOnePiece() {
-        String js = WebServer.controlSectionJs();
-        assertTrue("every control button's onclick resolves ctrl in this block",
-                js.contains("function ctrl("));
-        assertTrue("the install-mode close paren must sit inside the string, not in code position",
-                js.contains("(install mode: \"+u.installMode+\"). Use the Install button"));
+    private static int firstNosniffAppend(String head) {
+        String needle = "X-Content-Type-Options: nosniff";
+        for (int at = head.indexOf(needle); at >= 0; at = head.indexOf(needle, at + 1)) {
+            if (statementContaining(head, at).trim()
+                    .startsWith("head.append(\"" + needle)) {
+                return at;
+            }
+        }
+        return -1;
+    }
+
+    /** The whole physical line of {@code src} that contains {@code index}. */
+    private static String statementContaining(String src, int index) {
+        if (index < 0) {
+            return "";
+        }
+        int from = src.lastIndexOf('\n', index) + 1;
+        int to = src.indexOf('\n', index);
+        return src.substring(from, to < 0 ? src.length() : to);
     }
 
     /**
-     * {@code stagedBlock()} assembles both staged-APK buttons into one {@code var h}. A statement terminator
-     * between them leaves "Discard staged" out of the DOM, and the handler line right after it then throws
-     * on a null element — so the whole block reads as a page that simply does nothing.
+     * {@code /files/<name>} offers its bytes inline only under the {@code dl} condition the page's Save
+     * buttons use, and the two evidence families keep the always-attachment form.
+     *
+     * <p>Both directions matter. Make the upload form unconditional and the preview stops working — an
+     * attachment is exactly what an {@code <img>} cannot render, and the page would show a broken icon
+     * for every photo. Make a crash or report inline and a browser that has always downloaded one now
+     * paints it into the tab, which is the difference between a report an operator keeps and one they
+     * lose when they navigate away to read the log.
      */
     @Test
-    public void stagedBlockJsRendersBothApkButtonsInOneStatement() {
-        String js = WebServer.updateSectionJs();
-        int install = js.indexOf("id=\"apkInstall\"");
-        int reset = js.indexOf("id=\"apkReset\"");
-        int wire = js.indexOf("innerHTML=h");
-        assertTrue("both buttons must be in the markup", install >= 0 && reset > install && wire > reset);
-        assertFalse("no statement may end between the two buttons",
-                js.substring(install, reset).contains(";"));
+    public void uploadsAreInlineAndEvidenceStillDownloads() {
+        String uploads = handlerBody(readWebServer(), "fileGet");
+        assertTrue("the uploaded-file route must pass a disposition that depends on ?dl=1",
+                uploads.contains("\"1\".equals(params.get(\"dl\"))"));
+        assertTrue("?dl=1 must be the argument to the stream call, not a decision made elsewhere",
+                uploads.indexOf("streamFile(") < uploads.indexOf("\"1\".equals(params.get(\"dl\"))"));
+        assertTrue("without the null branch the file is always an attachment and the preview cannot"
+                + " render it", uploads.contains(": null"));
+
+        String crash = handlerBody(readWebServer(), "crashGet");
+        String report = handlerBody(readWebServer(), "reportGet");
+        assertTrue("crash bodies must keep the three-argument (attachment) form",
+                crash.contains("streamFile(os, f, contentTypeFor(f.getName()))")
+                        && !crash.contains("params.get(\"dl\")"));
+        assertTrue("report bodies must keep the three-argument (attachment) form",
+                report.contains("streamFile(os, f, contentTypeFor(f.getName()))")
+                        && !report.contains("params.get(\"dl\")"));
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    /**
+     * The dispatch block for one route key: from its {@code case} label to the next one. Reading the
+     * handler rather than reimplementing it is the point — a gate that only exists in a test's model of
+     * the code is the thing this file is here to prevent.
+     */
+    private static String handlerBody(String src, String routeKey) {
+        String marker = "case \"" + routeKey + "\":";
+        int at = src.indexOf(marker);
+        assertTrue("WebServer.java has no case \"" + routeKey + "\" — the route key or the dispatch was"
+                + " renamed, so every gate assertion against this row would pass vacuously.", at >= 0);
+        int next = src.indexOf("\n            case \"", at + marker.length());
+        int dflt = src.indexOf("\n            default:", at + marker.length());
+        if (dflt >= 0 && (next < 0 || dflt < next)) {
+            next = dflt;
+        }
+        return src.substring(at, next < 0 ? src.length() : next);
+    }
+
+    /** The route key whose {@code case} block contains {@code index}. */
+    private static String enclosingCaseKey(String src, int index) {
+        int at = src.lastIndexOf("\n            case \"", index);
+        assertTrue("a destructive call outside any case block?", at >= 0);
+        int from = at + "\n            case \"".length();
+        int to = src.indexOf("\"", from);
+        return src.substring(from, to);
     }
 
     private static Map<String, String> headers(String... kv) {
@@ -316,16 +652,46 @@ public class WebServerRoutingTest {
         return m;
     }
 
-    /**
-     * A removal request is destructive and changes what the frame displays, so it is reachable only by
-     * POST. The routing table deliberately maps the path for every method and the handler enforces the
-     * verb — pinning both halves, because a route that silently answers GET would let any page the
-     * operator visits delete the library through an {@code <img>} tag.
-     */
-    @org.junit.Test
-    public void forgetIsRoutedForBothMethodsAndEnforcedInHandler() {
-        assertEquals("forgetMedia", WebServer.route("POST", "/forget"));
-        assertEquals("forgetMedia", WebServer.route("GET", "/forget"));
+    private static String readWebServer() {
+        File start = new File(System.getProperty("user.dir", ".")).getAbsoluteFile();
+        for (File dir = start; dir != null; dir = dir.getParentFile()) {
+            File direct = new File(dir, WEBSERVER_JAVA);
+            if (direct.isFile()) {
+                return slurp(direct);
+            }
+            // A Gradle unit-test task may run with the module directory as its working directory, so
+            // "app/src/..." is also legitimately "src/...".
+            File module = new File(dir, WEBSERVER_JAVA.substring("app/".length()));
+            if (module.isFile()) {
+                return slurp(module);
+            }
+        }
+        throw new AssertionError("Could not find " + WEBSERVER_JAVA + " walking up from " + start
+                + " — these tests read the dispatch to check where the gates sit, so they cannot pass"
+                + " without it. A moved file must be a deliberate edit, not a green suite.");
     }
 
+    private static String slurp(File f) {
+        StringBuilder sb = new StringBuilder((int) Math.min(f.length(), 1 << 20));
+        BufferedReader in = null;
+        try {
+            in = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+            char[] buf = new char[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                sb.append(buf, 0, n);
+            }
+        } catch (IOException e) {
+            throw new AssertionError("Cannot read " + f + ": " + e, e);
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (IOException ignored) {
+                    // nothing useful to do
+                }
+            }
+        }
+        return sb.toString();
+    }
 }

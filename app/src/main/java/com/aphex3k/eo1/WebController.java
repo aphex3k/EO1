@@ -83,6 +83,23 @@ public interface WebController {
     String buildStateJson();
 
     /**
+     * The {@code /state} document with the named top-level blocks left out — the page's polled read, which
+     * must not pay for the anchor census, two directory listings and the live player read every ten
+     * seconds. Semantics (a denylist; unknown names ignored; nothing recognisable named means the whole
+     * document) are {@link StateFilter}'s.
+     *
+     * @param skip comma-separated block names, from the {@code skip} query parameter.
+     */
+    String buildStateJson(String skip);
+
+    /**
+     * The source of the bundled web UI ({@code assets/web/}), handed to {@link WebAssets} at server
+     * construction. The server holds no {@code Context} and must not need one; this is the one place it
+     * borrows the activity's.
+     */
+    android.content.res.AssetManager assetManager();
+
+    /**
      * One-line identity of the running build (version, variant, source commit, signing-key verdict)
      * for the page header. The certificate's own facts are only in {@code /state}: the server holds
      * no {@code Context}, and this has to stay renderable without one.

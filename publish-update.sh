@@ -5,7 +5,8 @@
 # Usage:
 #   ./publish-update.sh [--check-only] <VERSION_CODE> [VERSION_NAME]
 #
-#   --check-only  validate the tree (currently: the CA root bundle) and exit without building.
+#   --check-only  validate the tree (the CA root bundle, and the web UI's source invariants) and
+#                 exit without building.
 #
 # Environment:
 #   EO1_UPDATE_HOST    Base URL the frames will fetch from, no trailing slash,
@@ -30,6 +31,12 @@
 #                      or carries an expired anchor a hard error before anything is built. This script
 #                      never fetches roots — ./update-roots.sh does, by hand, and the result is a
 #                      commit. See docs/TRUST.md.
+#   EO1_UPDATE_WEBUI_OPTIONAL
+#                      Set to publish over a web UI the gate dislikes. Unset (default) makes that a
+#                      hard error: ./check-web-ui.sh syntax-checks assets/web/app.js (a page with one
+#                      stray token renders, looks usable and has no working handlers), asserts the
+#                      shell still asks for exactly /app.css and /app.js, and — after the build —
+#                      asserts all three assets are really in the APK and none of them is empty.
 #
 # Signing is read from the gitignored root local.properties:
 #   eo1.signing.store.file / eo1.signing.store.password /
@@ -209,6 +216,62 @@ if [ -n "$ROOTS_PROBLEM" ]; then
     fi
 fi
 
+# ---------------------------------------------------------------------------
+# The web UI gate — ./check-web-ui.sh, in the repo root.
+#
+# The page used to be ~700 lines of HTML and JavaScript concatenated inside WebServer
+# as Java string literals, which made it uncheckable as well as unauthorable: a
+# <script> element is parsed whole before any of it runs, so one stray token left every
+# handler undefined on a page that still rendered, whose tabs still switched and whose
+# buttons still looked pressable. As files under assets/web/ the script can be handed to
+# `node --check`, so the gate asks that, plus the two things the shell's contract rests
+# on: index.html still loads exactly /app.css and /app.js (the only two paths
+# WebAssets.assetPathFor will serve), and app.js still builds its DOM with
+# createElement/textContent rather than innerHTML — nothing server-side escapes
+# anything any more, so that rule IS the escaping.
+#
+# With an APK it also reads the package, which is the part no source check can do:
+# release sets shrinkResources=true, and while the shrinker is documented to work on
+# resource entries and resources.arsc and to leave assets/ alone, the frame's ENTIRE
+# control plane riding on that belief is worth one look at the artifact. So it asserts
+# assets/web/{index.html,app.css,app.js} are in the APK and that none of them is 0
+# bytes — an empty asset is what WebAssets.load() throws "asset … is empty" on, and
+# WebServer answers the operator with a plain-text refusal, which is a much worse thing
+# to discover behind glass than at publish time.
+#
+# The source half runs BEFORE the build (so a broken page costs no versionCode) and again
+# with the APK after it; --check-only therefore runs the source half and stops.
+# EO1_UPDATE_WEBUI_OPTIONAL=1 skips it, same shape as the roots, mapping and reflection
+# gates.
+# ---------------------------------------------------------------------------
+run_webui_gate() {
+    if [ -n "${EO1_UPDATE_WEBUI_OPTIONAL:-}" ]; then
+        echo "WARNING: skipping the web UI gate (EO1_UPDATE_WEBUI_OPTIONAL is set)." >&2
+        echo "         A page that does not parse renders normally and does nothing." >&2
+        return 0
+    fi
+    if [ ! -x "$ROOT/check-web-ui.sh" ]; then
+        echo "ERROR: $ROOT/check-web-ui.sh is not runnable, and it is the only thing that checks" >&2
+        echo "       the shipped page parses and that assets/web/ survived the build." >&2
+        echo "       Restore its mode (chmod +x), or re-run with EO1_UPDATE_WEBUI_OPTIONAL=1." >&2
+        exit 1
+    fi
+    WEBUI_ARGS=()
+    if [ -n "${1:-}" ]; then
+        WEBUI_ARGS+=("$1")
+    fi
+    if ! GATE_OUT="$("$ROOT/check-web-ui.sh" ${WEBUI_ARGS[@]+"${WEBUI_ARGS[@]}"})"; then
+        printf '%s\n' "$GATE_OUT" >&2
+        echo "ERROR: refusing to publish. If the gate itself is wrong — a rule that no longer" >&2
+        echo "       matches how the page is written — fix the script, or re-run with" >&2
+        echo "       EO1_UPDATE_WEBUI_OPTIONAL=1 after reading what it said." >&2
+        exit 1
+    fi
+    printf '%s\n' "$GATE_OUT"
+}
+
+run_webui_gate ""
+
 if [ "$CHECK_ONLY" -eq 1 ]; then
     echo
     echo "Checks passed. Nothing was built, signed, staged or published."
@@ -268,6 +331,11 @@ else
     fi
     printf '%s\n' "$GATE_OUT"
 fi
+
+# The same gate, now able to read the package: the source half already passed before the build, so
+# what this adds is the question no source check can answer — did the three assets survive into
+# this APK, at the paths WebAssets asks the AssetManager for, and with bytes in them.
+run_webui_gate "$APK"
 
 if command -v shasum >/dev/null 2>&1; then
     SHA256=$(shasum -a 256 "$APK" | awk '{print $1}')

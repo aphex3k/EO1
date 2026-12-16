@@ -29,6 +29,15 @@
 #     UpdateManager stages any manifest build with a strictly greater versionCode than the installed
 #     app, so a deploy below what the frame's manifest publishes is undone by the frame itself on its
 #     next update cycle.
+#   * Gates. Before anything is installed, the release variant is asked two questions about its own
+#     binary (both live with the build step in deploy-debug.sh, which is the engine this only
+#     configures). ./check-release-reflection.sh asks whether the types Gson builds by reflection
+#     survived R8; ./check-web-ui.sh syntax-checks assets/web/app.js — a <script> is parsed whole
+#     before any of it runs, so one stray token is a page that renders, looks usable and has no
+#     working handlers — asserts the shell still loads exactly /app.css and /app.js, and asserts all
+#     three assets are present and non-empty in the APK (release sets shrinkResources=true, and the
+#     frame's entire control plane is those three files). Each is refused by default;
+#     EO1_SKIP_REFLECTION_CHECK=1 and EO1_SKIP_WEBUI_CHECK=1 step past them on purpose.
 #   * Observability. Release is R8-minified: the on-screen debug board is off, /state omits its
 #     debug-gated fields, the panel shows no version overlay (and quiet hours make it black), and a
 #     crash trace names obfuscated classes until retraced. This script therefore archives the build's

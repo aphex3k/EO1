@@ -5577,6 +5577,16 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         return BuildFacts.summary(this);
     }
 
+    /**
+     * The bundled web UI's source. The server holds no {@code Context} — it is started before the
+     * configuration is loaded and must bind without waiting on anything — so this is the one borrow, and
+     * {@link WebAssets} reads each file at most once and caches the bytes.
+     */
+    @Override
+    public android.content.res.AssetManager assetManager() {
+        return getAssets();
+    }
+
     @Override
     public String deviceName() {
         return settingsManager != null ? settingsManager.deviceName() : "";
@@ -5726,8 +5736,18 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         return o;
     }
 
-    @Override
+    /** The whole document, as the diagnostics report's {@code state} section and every script get it. */
     public String buildStateJson() {
+        return buildStateJson(null);
+    }
+
+    /**
+     * @param skip comma-separated top-level blocks to leave out — see {@link StateFilter}. {@code null}
+     *             or unrecognisable means the whole document, which is what every existing caller passes.
+     */
+    @Override
+    public String buildStateJson(String skip) {
+        StateFilter filter = StateFilter.parse(skip);
         JsonObject o = new JsonObject();
 
         JsonObject device = new JsonObject();
@@ -5930,15 +5950,22 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         input.addProperty("lastKeyAtMs", lastKeyEventAtMs);
         o.add("input", input);
 
-        o.add("update", updateManager.stateJson());
-        o.add("mqtt", mqttStateJson());
-        o.add("watchdog", watchdogStateJson());
-        o.add("crash", crashBlockJson());
-        o.add("trust", trustBlockJson());
-        o.add("font", fontBlockJson());
-        o.add("diagnostics", diagnosticsBlockJson());
+        // Everything below this line is a block a caller may ask not to be built, because building it
+        // costs something a field read does not: a directory listing, an anchor census, a live player
+        // read, a map copy. The guard has to sit OUTSIDE the construction — guarding only the `add`
+        // would pay the cost and drop the answer, which is the one thing the parameter exists to avoid.
+        // A new block built from anything but plain fields must use the same guard; see StateFilter for
+        // why it is a denylist, and why forgetting the guard there is a few wasted bytes rather than a
+        // silently missing answer.
+        if (filter.want("update")) o.add("update", updateManager.stateJson());
+        if (filter.want("mqtt")) o.add("mqtt", mqttStateJson());
+        if (filter.want("watchdog")) o.add("watchdog", watchdogStateJson());
+        if (filter.want("crash")) o.add("crash", crashBlockJson());
+        if (filter.want("trust")) o.add("trust", trustBlockJson());
+        if (filter.want("font")) o.add("font", fontBlockJson());
+        if (filter.want("diagnostics")) o.add("diagnostics", diagnosticsBlockJson());
 
-        o.add("telemetry", DeviceTelemetry.snapshot(this));
+        if (filter.want("telemetry")) o.add("telemetry", DeviceTelemetry.snapshot(this));
 
         // Reported on every build, not just debug. This is the block that answers "what is on the screen,
         // and why is it black", and a release frame that cannot say which engine it chose, which rung of
@@ -5947,24 +5974,28 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         //
         // `shown` is the snapshot taken above, shared with the media block. The builder itself lives in
         // VideoStateJson so the rule "describe only what the panel holds" is testable at all.
-        VideoStateJson.Frame frameFacts = new VideoStateJson.Frame();
-        frameFacts.engine = videoPlayer == tsPlayerController
-                ? VideoEngineReport.TS_PLAYER : VideoEngineReport.MEDIA_PLAYER;
-        frameFacts.preferTsPlayer = preferTsPlayer;
-        frameFacts.tsSupported = tsAllowed;
-        frameFacts.tsLibraryLoaded = tsLibraryLoaded;
-        frameFacts.tsLoadError = tsLoadError;
-        frameFacts.tsSilicon = tsSilicon;
-        frameFacts.playerImpl = mediaPlayerImpl;
-        frameFacts.modelProfile = platform();
-        frameFacts.tsModelAllows = tsModelAllows;
-        frameFacts.tsGateAxis = tsGateAxis;
-        frameFacts.buildFlag = BuildConfig.USE_TSPLAYER;
-        frameFacts.panelShape = lastFrameShape == null ? null : lastFrameShape.toString();
-        frameFacts.frameOrientation = lastFrameOrientation;
-        frameFacts.tsFallbacks = tsFallbackCount;
-        frameFacts.debugBuild = BuildConfig.DEBUG;
-        o.add("video", VideoStateJson.build(shown, frameFacts, new StatePlayerProbe(shown)));
+        if (filter.want("video")) {
+            VideoStateJson.Frame frameFacts = new VideoStateJson.Frame();
+            frameFacts.engine = videoPlayer == tsPlayerController
+                    ? VideoEngineReport.TS_PLAYER : VideoEngineReport.MEDIA_PLAYER;
+            frameFacts.preferTsPlayer = preferTsPlayer;
+            frameFacts.tsSupported = tsAllowed;
+            frameFacts.tsLibraryLoaded = tsLibraryLoaded;
+            frameFacts.tsLoadError = tsLoadError;
+            frameFacts.tsSilicon = tsSilicon;
+            frameFacts.playerImpl = mediaPlayerImpl;
+            frameFacts.modelProfile = platform();
+            frameFacts.tsModelAllows = tsModelAllows;
+            frameFacts.tsGateAxis = tsGateAxis;
+            frameFacts.buildFlag = BuildConfig.USE_TSPLAYER;
+            frameFacts.panelShape = lastFrameShape == null ? null : lastFrameShape.toString();
+            frameFacts.frameOrientation = lastFrameOrientation;
+            frameFacts.tsFallbacks = tsFallbackCount;
+            frameFacts.debugBuild = BuildConfig.DEBUG;
+            // The probe is the reason this block is guardable at all: it is the one place a /state read
+            // touches the live player, and it may only do so for a clip the panel holds.
+            o.add("video", VideoStateJson.build(shown, frameFacts, new StatePlayerProbe(shown)));
+        }
 
         // What a display path is putting on the panel right now, present only while that differs from what
         // is provably up. Two facts, because they are two different moments: Glide has the new file loading
@@ -6000,7 +6031,7 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             media.add("attempt", attemptJson);
         }
 
-        if (BuildConfig.DEBUG) {
+        if (BuildConfig.DEBUG && filter.want("debug")) {
             // The same filtered view the panel renders, so /state can never print a row about an asset the
             // wall no longer holds while the overlay correctly omits it. One filter, two surfaces.
             // Filtered by the <em>snapshot</em> every other panel-scoped field in this response was built

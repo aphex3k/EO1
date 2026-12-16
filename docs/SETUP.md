@@ -30,7 +30,7 @@ your LAN. Example: <http://your-host/update-out/eo1-release-1.apk>
 
 A frame's files only rotate once its configuration holds a backend entry of type `local`. Uploading
 a file does not write that entry, and nothing else writes it either — so on a frame without one, an
-upload sits safely on disk, lists normally in the page's Files table, and never reaches the screen.
+upload sits safely on disk, lists normally in the page's Files tab, and never reaches the screen.
 
 Two ways to write it:
 
