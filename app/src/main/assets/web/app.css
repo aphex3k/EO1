@@ -181,6 +181,9 @@ a { color: var(--accent); }
 
 .note { color: var(--fg2); font-size: 12.5px; margin: 6px 0; }
 .note code { color: var(--fg); }
+/* A warning inside a sentence, not a banner: the upload cap note is one clause of the queue summary,
+   and promoting it to a box would bury the count and byte total the operator is actually reading. */
+.note .warn { color: var(--warn); }
 
 /* Fact lists: label left, value right, wrapping to a stack on a narrow panel. */
 dl { margin: 0; display: grid; gap: 2px; }

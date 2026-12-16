@@ -723,7 +723,12 @@ function renderBackendRow(list, i) {
     input.value = str(b[f.key]);
     if (f.ph) { input.placeholder = f.ph; }
     if (f.key === 'host') { input.setAttribute('autocapitalize', 'none'); input.setAttribute('spellcheck', 'false'); }
-    input.addEventListener('change', function () { b[f.key] = input.value.trim(); });
+    // Secrets are written back verbatim. A password or Flickr key can legitimately carry a leading or
+    // trailing space, and trimming on save would silently change the credential the frame then sends —
+    // a wrong secret that looks like the right one, and a login failure with no edit to point at.
+    input.addEventListener('change', function () {
+      b[f.key] = f.secret ? input.value : input.value.trim();
+    });
     card.appendChild(labelled(f.label, input));
   });
 
@@ -1216,10 +1221,13 @@ function renderLastUploaded() {
   var box = $('lastShot');
   if (!box) { return; }
   clear(box);
+  // The entry, not just its name: the caption underneath prints this file's own timestamp, and taking
+  // it from files[0] described a different file whenever the newest upload was a video or a sidecar
+  // report — exactly the case where the newest thing on disk is not the newest photo.
   var newest = null;
   for (var i = 0; i < files.length; i++) {
     var n = str(files[i].name);
-    if (isImage(n) && !/\.incompat\.txt$/i.test(n)) { newest = n; break; }
+    if (isImage(n) && !/\.incompat\.txt$/i.test(n)) { newest = files[i]; break; }
   }
   if (!newest) {
     box.appendChild(el('span', 'note', files.length
@@ -1227,12 +1235,13 @@ function renderLastUploaded() {
         : 'nothing uploaded yet'));
     return;
   }
-  box.appendChild(el('p', 'note', newest + ' · ' + fmtTime(files[0].lastModified)
+  var nm = str(newest.name);
+  box.appendChild(el('p', 'note', nm + ' · ' + fmtTime(newest.lastModified)
       + ' — where you left off'));
   var img = el('img');
   img.loading = 'lazy';
-  img.alt = newest;
-  img.src = fileUrl(newest, false);
+  img.alt = nm;
+  img.src = fileUrl(nm, false);
   box.appendChild(img);
 }
 
@@ -1279,6 +1288,17 @@ function renderQueue() {
         + (failed ? ' · ' + failed + ' failed' : '')
         + (done ? ' · ' + done + ' sent' : '')
         + (uploading ? '' : '. Nothing has been sent until you press Start.')));
+    // Said at pick time, before a byte moves: #133 asked for the 32-file limit to be visible the moment
+    // an oversized selection is made, and an operator who learns it from a manual mid-transfer has
+    // already lost the batch. The cap is not a failure here — files go one per request — but the
+    // operator should still see that the frame would have refused this as a single request.
+    var cap = ((boot || {}).upload || {}).maxParts;
+    if (cap && queue.length > cap) {
+      note.appendChild(el('span', 'warn', ' ' + queue.length + ' is more than the ' + cap
+          + ' files this frame accepts in one request. Sent as one batch that would have been refused '
+          + 'outright and nothing would have been saved; here each file goes on its own, so all '
+          + queue.length + ' will be sent and a dropped transfer costs one photo, not the set.'));
+    }
   }
   // One rule, one place. Disabling Start inside runQueue() and then calling renderQueue() two
   // statements later recomputed it from the still-queued files and re-enabled the button on every item,
