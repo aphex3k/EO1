@@ -6170,6 +6170,16 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         return UploadedMedia.resolve(UploadedMedia.dirFor(this), name);
     }
 
+    /**
+     * The media-cache half of the page's preview routes. Delegates wholly: the ownership test and the
+     * directory check are {@code MediaManager}'s, because it is the object that knows which directory this
+     * generation actually acquired into.
+     */
+    @Override
+    public File cachedMediaFile(String name) {
+        return mediaManager != null ? mediaManager.cachedMediaFile(name) : null;
+    }
+
     @Override
     public boolean deleteUploadedFile(String name) {
         return UploadedMedia.delete(UploadedMedia.dirFor(this), name);

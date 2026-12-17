@@ -332,6 +332,12 @@ public class WebServer {
             }
             return "fileGet";
         }
+        // Read-only by design: there is no /cache/<name>/delete, because the cache is the app's to
+        // reclaim and a second deletion path beside MediaCacheManager's eviction would be a second
+        // answer to "what may be unlinked here".
+        if (path.startsWith("/cache/")) {
+            return "cacheGet";
+        }
         if (path.equals("/crashes")) {
             return "crashesPage";
         }
@@ -641,23 +647,40 @@ public class WebServer {
                     send(os, 404, "text/plain", "not found");
                     return;
                 }
-                String type = contentTypeFor(f.getName());
-                // Inline by default, because a preview of the last upload is the only way an operator
-                // mid-library knows where they stopped, and an <img> cannot show an attachment.
-                //
-                // Inline is granted ONLY to the types a browser cannot turn into a document. That
-                // restriction is not decoration: POST /upload is ungated by design (a form POST from any
-                // page the frame's kiosk WebView ever renders can put bytes here), the stored name is
-                // whatever the uploader typed, and an unmapped or absent extension maps to
-                // application/octet-stream — the one type browsers MIME-sniff into something executable.
-                // Attaching those keeps the bytes unrenderable at the frame's own origin, which is the
-                // origin that holds the configuration token in localStorage and passes the same-origin
-                // check on every write. Anything the page cannot preview stays a download; ?dl=1 forces
-                // it for the rest. (X-Content-Type-Options: nosniff in writeHead is the second gate.)
-                boolean previewable = type.startsWith("image/") || type.startsWith("video/")
-                        || type.startsWith("text/");
-                streamFile(os, f, type,
-                        ("1".equals(params.get("dl")) || !previewable) ? f.getName() : null);
+                serveMedia(os, f, params);
+                break;
+            }
+
+            case "cacheGet": {
+                if (!method.equals("GET")) {
+                    send(os, 405, "text/plain", "method not allowed");
+                    return;
+                }
+                // Gated, and gated first. What this route hands out is the operator's library as fetched
+                // from Immich or Flickr, not content this frame wrote about itself. The two ungated stores
+                // outside the upload dir (crashes, reports) earn it by holding app-written evidence that
+                // must answer on a frame that is down; a media preview has no such claim, and an
+                // unauthenticated peer holding /state — which names the cached file on the wall — plus the
+                // ungated rotation trigger could otherwise walk the whole library out of the cache one
+                // asset at a time.
+                String cacheGate = configGateError(params);
+                if (cacheGate != null) {
+                    sendJson(os, 403, errorJson(cacheGate));
+                    return;
+                }
+                // The bytes of the asset currently on the wall, which for anything not uploaded lives in
+                // the media cache and is reachable by no other route. Resolution is MediaManager's, and
+                // it is bounded twice over — the name must match MediaCacheManager's owned-cache pattern
+                // (hex/UUID, so it cannot carry a slash or a ..) and it must already be a file inside the
+                // generation's cache directory. Nothing here fetches from a backend to make a preview
+                // work: a page asking to look at media must not be able to spend the frame's data.
+                String name = urlDecode(segmentAfter(path, "/cache/", null));
+                File cf = controller.cachedMediaFile(name);
+                if (cf == null) {
+                    send(os, 404, "text/plain", "not in the media cache");
+                    return;
+                }
+                serveMedia(os, cf, params);
                 break;
             }
 
@@ -1712,6 +1735,31 @@ public class WebServer {
 
     private void sendJson(OutputStream os, int status, JsonObject body) throws IOException {
         send(os, status, "application/json", body.toString());
+    }
+
+    /**
+     * Streams a media file for the page — the shared rule behind {@code /files/<name>} and
+     * {@code /cache/<name>}, so the inline decision cannot be made differently in two places.
+     *
+     * <p>Inline by default, because an {@code <img>} cannot render an attachment and both a preview of the
+     * last upload and a preview of what is on the wall depend on that.
+     *
+     * <p>Inline is granted ONLY to the types a browser cannot turn into a document. That restriction is not
+     * decoration: {@code POST /upload} is ungated by design (a form POST from any page the frame's kiosk
+     * WebView ever renders can put bytes here), the stored name is whatever the uploader typed, and an
+     * unmapped or absent extension maps to {@code application/octet-stream} — the one type browsers
+     * MIME-sniff into something executable. Attaching those keeps the bytes unrenderable at the frame's own
+     * origin, which is the origin holding the configuration token in localStorage and passing the
+     * same-origin check on every write. Anything the page cannot preview stays a download, and {@code ?dl=1}
+     * forces the attachment form for the rest. ({@code X-Content-Type-Options: nosniff} in
+     * {@link #writeHead} is the second gate, not this one.)
+     */
+    private void serveMedia(OutputStream os, File f, Map<String, String> params) throws IOException {
+        String type = contentTypeFor(f.getName());
+        boolean previewable = type.startsWith("image/") || type.startsWith("video/")
+                || type.startsWith("text/");
+        streamFile(os, f, type,
+                ("1".equals(params.get("dl")) || !previewable) ? f.getName() : null);
     }
 
     /** Streams a file as a download — the crash and report bodies, which nobody previews inline. */

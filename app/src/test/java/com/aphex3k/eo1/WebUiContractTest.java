@@ -334,6 +334,9 @@ public class WebUiContractTest {
         {"/files", "fileList"},
         {"/files/a.jpg", "fileGet"},
         {"/files/a.jpg/delete", "fileDelete"},
+        // The media cache, reached only by a URL the page assembles (see CONSTRUCTED_READ_URLS): the name
+        // comes from /state, so no literal in app.js is ever a whole cache URL.
+        {"/cache/178a4ea6-6675-49c7-be59-674b84987622.jpg", "cacheGet"},
         {"/crash.json", "crashJson"},
         {"/crash/crash-1-a-java-9.txt", "crashGet"},
         {"/crash/crash-1-a-java-9.txt/delete", "crashDelete"},
@@ -369,6 +372,36 @@ public class WebUiContractTest {
         {"fileDelete", "/files/", "/delete", "POST|DELETE"},
         {"crashDelete", "/crash/", "/delete", "POST|DELETE"},
         {"reportDelete", "/report/", "/delete", "POST|DELETE"},
+    };
+
+    /**
+     * The read-only twin of {@link #DELETE_CONSTRUCTIONS}: routes whose URL the page assembles, listed so
+     * the reverse assertion is satisfied by the page actually <b>building</b> the URL rather than by any
+     * literal that happens to start with the same characters.
+     *
+     * <p>{@code /cache/<name>} needs this for a reason the three deletes do not. Their blindness is obvious
+     * — the route <em>is</em> the {@code /delete} suffix, so no literal can name it whole. The cache prefix
+     * is a complete route on its own, so the literal scan in
+     * {@link #everyRouteIsEitherReachedByThePageOrDeliberatelyNot} reports {@code cacheGet} reached by any
+     * string starting {@code '/cache/'} — <b>including the one in {@code url.indexOf('/cache/') === 0}</b>,
+     * a comparison that requests nothing. Delete the preview's URL builder, leave that comparison so the
+     * gate note still renders, and the reverse assertion passes on the strength of a string test. This row
+     * is what makes the reach real.
+     *
+     * <p>It also pins the half the generic token walk cannot: {@code cacheGet} is deliberately
+     * <b>not</b> in {@link #TOKEN_GATED_KEYS}, because that check charges every literal of a gated route
+     * with carrying the token, and the comparison literal above carries nothing — adding the key would fail
+     * on a line that is correctly not attaching a secret, and the fix would be to loosen the check for
+     * everything. So the token requirement is pinned where it is real: this row requires the build to go
+     * through {@code withToken}, which is the only way an {@code <img>} or {@code <video>} can authenticate
+     * at all, and without which a cache asset renders as a broken icon.
+     *
+     * <p>Rows are {@code {route key, regex matching the page's build, a whole URL standing for the finished
+     * one, what the build is}}.
+     */
+    private static final String[][] CONSTRUCTED_READ_URLS = {
+        {"cacheGet", "withToken\\(\\s*'/cache/'\\s*\\+\\s*[A-Za-z_$][\\w$]*\\s*\\)",
+                "/cache/photo%20clip.jpg", "builds the preview's URL for a media-cache asset"},
     };
 
     /**
@@ -481,6 +514,19 @@ public class WebUiContractTest {
             assertFalse("'" + key + "' is a destructive route and cannot be listed as deliberately not"
                     + " called — that list is how a Delete button disappears quietly",
                     NOT_CALLED_BY_PAGE.containsKey(key));
+            reached.add(key);
+        }
+        // Same reason, read-only shape: a prefix literal is not a call, so these are matched as builds.
+        for (String[] row : CONSTRUCTED_READ_URLS) {
+            String key = row[0];
+            assertTrue("'" + key + "' is not reached: app.js never " + row[3] + " (required shape: "
+                    + row[1] + "). A literal that merely starts with the route's prefix is not a request —"
+                    + " without this row, a leftover string comparison would keep a route that nothing"
+                    + " calls looking called.",
+                    Pattern.compile(row[1]).matcher(code).find());
+            assertEquals("'" + key + "': the URL the page assembles no longer classifies as " + key
+                            + ", so the build above is not the read this row thinks it is",
+                    key, WebServer.route("GET", row[2]));
             reached.add(key);
         }
         // Markup reaches routes too: the shell's own two assets and the noscript links to the raw
@@ -607,6 +653,57 @@ public class WebUiContractTest {
                     at >= helper && at < transportEnd);
         }
         assertEquals("exactly the helper's append and req()'s already-has-token test", 2, occurrences);
+    }
+
+    /**
+     * What the page does with a cache asset it is <b>not</b> allowed to show — the case on nearly every
+     * frame, because Trusted Network is off by design and {@code /cache/<name>} refuses without it.
+     *
+     * <p>Two defects live here, one per half, and neither is visible from the frame.
+     *
+     * <ul>
+     *   <li><b>A gate that checks one of its two halves.</b> The route demands Trusted Network <em>and</em>
+     *       the token. Derive {@code gateShut} from the switch alone and a frame with the switch on and no
+     *       token remembered in this browser still builds the URL, and an {@code <img>} cannot authenticate
+     *       any other way than by carrying it — so the operator sees a broken-image icon and the server's
+     *       reason never reaches them. Both halves must be in the predicate.</li>
+     *   <li><b>A refusal with no sentence attached.</b> Hiding the stage is not enough: a blank preview
+     *       beside a photograph the frame genuinely has reads as a bug in this page, and the operator
+     *       toggles the wrong thing. The branch has to name the store, the switch, and the token.</li>
+     * </ul>
+     *
+     * <p>The assertions are substrings of the shipped sentence, which is the file's usual style and the
+     * price of having no JavaScript engine here: rewording the message is allowed, dropping the facts in it
+     * is not.
+     */
+    @Test
+    public void aCacheAssetThePageMayNotFetchSaysWhyInsteadOfBreaking() {
+        String code = jsCode();
+        int decl = code.indexOf("var needsToken");
+        int branch = decl >= 0 ? code.indexOf("if (gateShut", decl) : -1;
+        int elseAt = branch >= 0 ? code.indexOf("else", branch) : -1;
+        assertTrue("app.js no longer decides whether a preview URL needs the frame's token, or has no"
+                + " branch for the case where it does and the caller has it not — so a cache asset is"
+                + " rendered as a broken image with no reason on the page",
+                decl >= 0 && branch > decl && elseAt > branch);
+
+        String predicate = code.substring(decl, branch);
+        assertTrue("the gate is Trusted Network AND the configuration token; checking only the switch"
+                + " builds a URL this frame answers 403 to, which an <img> can only show as a broken icon",
+                predicate.contains("trustedNetwork") && predicate.contains("token()"));
+        assertTrue("and it must be keyed on the cache prefix, since an upload is served ungated and an"
+                + " upload whose preview is hidden for a token it does not need is a new bug of the same"
+                + " shape", predicate.contains("'/cache/'"));
+
+        String refusal = code.substring(branch, elseAt);
+        assertTrue("the refusal hides the stage — a leftover <img> from the previous asset would otherwise"
+                + " sit there showing the last thing that did load", refusal.contains("stage.hidden = true"));
+        for (String fact : new String[] {"media cache", "Trusted Network", "token"}) {
+            assertTrue("the refusal no longer says \"" + fact + "\". A blank preview beside an asset the"
+                    + " frame really does hold reads as a page fault, and the one thing the operator"
+                    + " must not do is go toggle a switch that was not the problem.",
+                    refusal.contains(fact));
+        }
     }
 
     // ---------------------------------------------------------------- escaping & legibility
@@ -753,12 +850,47 @@ public class WebUiContractTest {
                 code.contains("hidden = !bool(boot.debug)"));
 
         // (2) The two header slots that carry a fact ship as unknowns.
-        Matcher pill = Pattern.compile("<span[^>]*id=\"trustedState\"[^>]*>([^<]*)</span>").matcher(html);
-        assertTrue("the trusted-network pill is missing from the shell", pill.find());
-        assertTrue("the pill ships \"" + pill.group(1).trim() + "\", which reads as an answer. A phone"
+        // Element-agnostic on purpose: the rule is that the slot's own text ships as a question, and the
+        // shell has already rendered it as a <span> and as a <button> (it became expandable). Matching the
+        // id and requiring the same tag to close it keeps both halves — a slot that never closes is not a
+        // slot, it is the rest of the document swallowed — without charging this test for the spelling.
+        Matcher pill = Pattern.compile("<(span|button)[^>]*id=\"trustedState\"[^>]*>([^<]*)</\\1>")
+                .matcher(html);
+        assertTrue("the trusted-network pill is missing from the shell — the test finds it by id, so an"
+                + " id change is a different pill, not this one renamed", pill.find());
+        assertTrue("the pill ships \"" + pill.group(2).trim() + "\", which reads as an answer. A phone"
                 + " that never reached this frame tells the operator to go change a setting on the frame"
                 + " — ship it as \"?\" and let renderBoot() replace it with on or off",
-                pill.group(1).contains("?"));
+                pill.group(2).contains("?"));
+
+        // (2b) The pill is a disclosure, not a badge. It opens the explanation of what the switch
+        // implies, which is the only place that text now lives — the always-on boot banner it replaced
+        // is gone, so if this control loses its wiring the explanation becomes unreachable rather than
+        // merely less prominent, and nothing else in the suite would notice.
+        assertTrue("the trusted-network pill is no longer a <button>; a <span> that toggles is not"
+                        + " keyboard-reachable, and an operator who cannot open the explanation of what"
+                        + " the switch costs is left deciding without it",
+                pill.group(1).equals("button"));
+        Matcher pillTag = Pattern.compile("<button[^>]*id=\"trustedState\"[^>]*>").matcher(html);
+        assertTrue("cannot re-read the pill's own attributes", pillTag.find());
+        String attrs = pillTag.group();
+        assertTrue("the pill lost aria-expanded — the note's visibility is derived from it, so without"
+                + " the attribute the disclosure is invisible to a screen reader and to any future test",
+                attrs.contains("aria-expanded=\"false\""));
+        Matcher controls = Pattern.compile("aria-controls=\"([A-Za-z0-9_-]+)\"").matcher(attrs);
+        assertTrue("the pill lost aria-controls, so the thing it opens is unnamed", controls.find());
+        String noteId = controls.group(1);
+        assertTrue("aria-controls names #" + noteId + ", which is not in the shell — the pill would open"
+                + " nothing", html.contains("id=\"" + noteId + "\""));
+        assertTrue("app.js must derive the note's visibility from the pill's aria-expanded rather than a"
+                + " private flag, or the two states drift apart and the note can be open while the pill"
+                + " says it is closed",
+                code.contains("getAttribute('aria-expanded')")
+                        && code.contains("setAttribute('aria-expanded'"));
+        assertTrue("the note must render what the switch implies in the frame's CURRENT state; a single"
+                + " static paragraph cannot say that off means a few routes are closed and on means the"
+                + " configuration, the fetched library and an APK are open to the LAN",
+                code.contains("boot.trustedNetwork") && code.contains("renderTrustedNote"));
 
         Matcher meta = Pattern.compile("<span[^>]*id=\"deviceMeta\"[^>]*>([^<]*)</span>").matcher(html);
         assertTrue("the header's address slot is missing from the shell", meta.find());

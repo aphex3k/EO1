@@ -16,10 +16,14 @@
     <span id="deviceMeta" class="meta">connecting…</span>
   </div>
   <div class="identRight">
-    <span id="trustedState" class="pill">trusted net: ?</span>
+    <button id="trustedState" class="pill" type="button" aria-expanded="false"
+      aria-controls="trustedNote">trusted net: ?</button>
     <button id="tokenBtn" class="ghost" type="button">token</button>
   </div>
 </header>
+<!-- Toggled by that pill, not permanently on the wall: what the switch implies is a thing an operator
+     asks about, not a notice that should out-rank the panel facts on every tab. -->
+<div id="trustedNote" class="note trustnote" hidden></div>
 <!-- A container, not a banner: renderBootWarnings fills it with zero or more .banner children and
      unhides it once. Left as a .banner itself, every notice inside it would be double-bordered and
      double-padded, and an empty one would still draw a box. -->
@@ -41,6 +45,23 @@
     <div class="card" id="cardNet"><h2>Network &amp; power</h2><dl id="netFacts"></dl></div>
     <div class="card" id="cardMqtt"><h2>MQTT</h2><dl id="mqttFacts"></dl></div>
     <p class="note" id="infoStamp"></p>
+  </section>
+
+  <section id="view-preview" class="view" hidden>
+    <div class="card">
+      <h2>On the wall</h2>
+      <p class="note" id="prevNote">nothing to preview</p>
+      <div id="prevStage" class="stage" hidden></div>
+      <div class="actions"><button type="button" id="prevLoad" hidden>Load video preview</button>
+        <button type="button" id="prevReload" class="ghost" hidden>Reload preview</button></div>
+      <p class="note" id="prevSize"></p>
+    </div>
+    <div class="card"><h2>Asset</h2><dl id="prevAsset"></dl></div>
+    <div class="card"><h2>Bytes</h2><dl id="prevBytes"></dl></div>
+    <div class="card"><h2>Measured from the file</h2><dl id="prevProbe"></dl></div>
+    <div class="card"><h2>Playback</h2><dl id="prevPlay"></dl></div>
+    <div class="card"><h2>Engine decision</h2><dl id="prevGate"></dl></div>
+    <p class="note" id="prevStamp"></p>
   </section>
 
   <section id="view-backends" class="view" hidden>
@@ -214,6 +235,7 @@
 
 <nav class="tabs" id="tabs">
   <button type="button" data-view="info">Info</button>
+  <button type="button" data-view="preview">Preview</button>
   <button type="button" data-view="backends">Backends</button>
   <button type="button" data-view="files">Files</button>
   <button type="button" data-view="settings">Settings</button>

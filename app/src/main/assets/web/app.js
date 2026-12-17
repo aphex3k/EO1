@@ -238,7 +238,7 @@ function closeSheet() {
 
 /* ---------------------------------------------------------------- views */
 
-var VIEWS = ['info', 'backends', 'files', 'settings', 'diag'];
+var VIEWS = ['info', 'preview', 'backends', 'files', 'settings', 'diag'];
 var current = 'info';
 
 /* The three legacy page URLs are the shell now (WebAssets.assetPathFor maps them onto index.html), so
@@ -275,7 +275,13 @@ function showView(name, replace) {
 }
 
 function onShow(name) {
+  // Leaving the tab stops the clip: audio out of a hidden tab is not what anyone asked for, and the
+  // stream holds one of the frame's three worker threads open while it runs.
+  if (name !== 'preview') { pausePreview(); }
   restartPolling();
+  // The preview is the one tab whose content is the thing that just changed, so don't wait up to a
+  // full poll interval to show it.
+  if (name === 'preview') { pollState(); }
   if (name === 'backends') { ensureConfig(); }
   if (name === 'settings') { ensureConfig(); loadFontFacts(); }
   if (name === 'files') { loadFiles(); }
@@ -308,6 +314,10 @@ function renderBoot() {
   clear(pill);
   pill.appendChild(el('span', null, 'trusted net: ' + fmtBool(boot.trustedNetwork, 'on', 'off')));
   pill.className = 'pill ' + (bool(boot.trustedNetwork) ? 'on' : 'off');
+  // The note is a disclosure, not a notice: it starts hidden and says nothing until asked. Re-rendering
+  // the label above must not silently collapse a note the operator already opened, so the open state
+  // lives in the attribute and is only rewritten when the frame's answer changes.
+  renderTrustedNote();
   document.body.className = boot.debug ? 'build-debug' : 'build-release';
   var debugBits = document.querySelectorAll('.debug-only');
   for (var i = 0; i < debugBits.length; i++) { debugBits[i].hidden = !bool(boot.debug); }
@@ -337,17 +347,57 @@ function renderBootWarnings() {
   if (!w) { return; }
   clear(w);
   // A self-recovery is not a crash, and the crash count says nothing about it. The frame already wrote
-  // the report; this line only says it happened.
+  // the report; this line only says it happened. This one stays permanently on the wall — unlike the
+  // Trusted Network explanation, which is a thing an operator asks about, not an event that happened.
   if (str(boot.rebootNote)) {
     w.appendChild(banner('warn', str(boot.rebootNote) + ' — the report is on the Diagnostics tab.'));
   }
-  if (!bool(boot.trustedNetwork)) {
-    w.appendChild(banner('warn',
-        'Trusted Network is off on the frame, so its configuration, label, text size, APK upload and '
-        + 'removal requests are closed. Everything on the Info, Files and Diagnostics tabs still works. '
-        + 'Switch it on in the options dialog on the frame itself.'));
-  }
   w.hidden = !w.firstChild;
+}
+
+/* What the Trusted Network switch actually opens, in the frame's own current state — written out on
+ * demand behind the header pill rather than parked above the panel facts on every tab. The wording is
+ * deliberately asymmetric: while it is off the consequence is an inconvenience, and while it is on the
+ * consequence is that the configuration (with stored credentials), the media cache the frame fetched,
+ * an APK to stage and a removal request are reachable by anything that can route to this port, gated
+ * only by a token printed on the frame's own screen. */
+function renderTrustedNote() {
+  var box = $('trustedNote');
+  var pill = $('trustedState');
+  if (!box || !pill) { return; }
+  var open = pill.getAttribute('aria-expanded') === 'true';
+  box.hidden = !open;
+  if (!open) { return; }
+  clear(box);
+  var on = bool(boot && boot.trustedNetwork);
+  if (on) {
+    box.appendChild(el('b', null, 'Trusted Network is ON. '));
+    box.appendChild(el('span', null,
+        'This browser can read and write the frame’s configuration — including the credentials it '
+        + 'stores in cleartext — stage an APK, change the label and text size, honour a removal '
+        + 'request, and read the media cache: the library this frame fetched from Immich or Flickr. '
+        + 'The only thing between that and any other machine on your network is the configuration '
+        + 'token, which is printed on the frame’s own screen, and a same-origin check that a script '
+        + 'running in this browser passes by definition. It does not time out. Switch it off at the '
+        + 'frame when you are done.'));
+  } else {
+    box.appendChild(el('b', null, 'Trusted Network is OFF. '));
+    box.appendChild(el('span', null,
+        'Closed to this browser: the configuration and its stored credentials, the frame’s label and '
+        + 'text size, staging an APK, honouring a removal request, and previewing anything the frame '
+        + 'fetched rather than uploaded. Everything read-only still works — state, logs, the files you '
+        + 'uploaded, crash and diagnostics reports, and the control buttons — because a frame you '
+        + 'cannot even look at is worth nothing. The switch lives on the frame itself (options dialog '
+        + '→ Media); no route here can turn it on, which is the point.'));
+  }
+}
+
+function toggleTrustedNote() {
+  var pill = $('trustedState');
+  if (!pill) { return; }
+  pill.setAttribute('aria-expanded',
+      pill.getAttribute('aria-expanded') === 'true' ? 'false' : 'true');
+  renderTrustedNote();
 }
 
 /* ---------------------------------------------------------------- /state polling */
@@ -525,6 +575,7 @@ function renderInfo() {
   // The staged-update card reads /state too, so it is refreshed here rather than only when Settings is
   // opened — renderStaged rebuilds only when the staged facts changed, so this cannot steal a press.
   if (current === 'settings') { renderStaged(); }
+  if (current === 'preview') { renderPreview(); }
 }
 
 /* A standing notice for each state that needs an operator, rather than a fact line they will not read. */
@@ -598,6 +649,403 @@ function flagLine(hold) {
       + ' · wake lock ' + fmtBool(hold.wakeLockHeld)
       + ' · asserted ' + fmtAge(ageSince(hold.assertedAtMs))
       + ' · repairs ' + num(hold.repairs, 0);
+}
+
+/* ---------------------------------------------------------------- Preview
+ *
+ * The asset the frame is showing, at its own resolution, with every fact the app already publishes
+ * about it. Two rules shape it:
+ *
+ * - Nothing here asks the frame for more than it has. The media URL points at bytes already on disk
+ *   (an upload via /files, a fetched asset via /cache); no route fetches from Immich or Flickr to make
+ *   a preview appear, because a page that is only looking must not be able to spend the frame's data,
+ *   its time, or one of its three worker threads waiting on a network.
+ * - Nothing is invented for display. Every row is a key /state already emits, which is the same
+ *   argument that keeps the asset DTO from growing fields a UI wants: if it isn't in the document, the
+ *   app isn't deciding with it, and printing it here would create a second source of truth.
+ *
+ * The media element is re-pointed only when the asset changes, never on a poll — otherwise the facts
+ * refreshing every ten seconds would restart a video and re-request an image nobody asked to reload. */
+
+var UPLOAD_STORE_DIR = 'uploaded/';   // the directory uploads land in, from UploadedMedia
+var prevShown = '';       // key|path of the media element currently in the stage
+var prevWanted = '';      // the URL the stage should be showing
+var prevLoaded = false;   // for video: the operator has asked for it
+var prevFailed = '';      // what this render could not decode, in the browser's own words
+var prevEl = null;        // the <img> or <video> in the stage, so it can be paused
+
+/** Takes the media element out of the stage — paused first. */
+function dropStage(stage) {
+  // A detached <video> keeps playing: audio out of a phone with nothing on screen, and a stream still
+  // held open against a server that has three worker threads and closes every connection.
+  pausePreview();
+  clear(stage);
+  stage.hidden = true;
+}
+
+/** Stops the clip without discarding it, for when the tab stops looking at it. */
+function pausePreview() {
+  var n = prevEl;
+  prevEl = null;
+  if (n && typeof n.pause === 'function') {
+    try { n.pause(); } catch (e) { /* a detached element that refuses to pause is already harmless */ }
+  }
+}
+
+function previewRecord(s) {
+  var m = s.media || {};
+  var screen = m.screen || {};
+  // What is provably on the wall first; what a display path is putting up next (an image still loading
+  // or a clip still preparing is the interesting case); what rotation selected only as a last resort,
+  // because "selected" is a decision, not a picture.
+  if (str(screen.type) && str(screen.type) !== 'none') {
+    return { rec: screen, source: 'what the panel provably holds' };
+  }
+  if (m.attempt) { return { rec: m.attempt, source: 'what a display path is putting up now' }; }
+  if (m.current) { return { rec: m.current, source: 'what rotation selected (not yet on the wall)' }; }
+  return { rec: null, source: '' };
+}
+
+/** The URL for an asset's bytes, choosing the route by where the path says they live. */
+function assetUrl(pathOrUrl) {
+  var p = str(pathOrUrl);
+  if (!p || p.indexOf('/') < 0) { return ''; }
+  var name = p.substring(p.lastIndexOf('/') + 1);
+  if (!name) { return ''; }
+  var enc = encodeURIComponent(name);
+  // The uploads dir is served ungated, like every other read of what the operator put there. The media
+  // cache is not: it holds the library this frame fetched from Immich or Flickr, so it asks for the
+  // configuration token, and an <img> or <video> has to carry it in the URL to load at all.
+  return p.indexOf(UPLOAD_STORE_DIR) >= 0 ? '/files/' + enc : withToken('/cache/' + enc);
+}
+
+function fmtBitRate(bps) {
+  bps = num(bps, -1);
+  if (bps < 0) { return undefined; }
+  return (bps / 1e6).toFixed(1) + ' Mbit/s';
+}
+
+/**
+ * Sizes the stage to the panel and says so.
+ *
+ * The box takes the hung frame's own aspect ratio from /state — video.panelShape, which is the viewport
+ * the app measured at layout time, before falling back to telemetry.display — and media inside it is
+ * aspect-filled, which is what the frame does to the same file: centerCrop for images, aspectScale
+ * max(vw/iw, vh/ih) about the view centre for clips. A letterboxed preview would be a friendlier picture
+ * and a lie about the wall.
+ */
+function sizeStage(stage, s, v) {
+  var shape = str(v.panelShape);            // "1080x1920", or "unmeasured"
+  var m = /^(\d+)\s*[x×]\s*(\d+)$/i.exec(shape);
+  var pw = 0, ph = 0;
+  if (m) { pw = parseInt(m[1], 10); ph = parseInt(m[2], 10); }
+  if (!pw || !ph) {
+    var disp = (s.telemetry || {}).display || {};
+    pw = num(disp.widthPx, 0); ph = num(disp.heightPx, 0);
+  }
+  if (pw > 0 && ph > 0) {
+    stage.style.setProperty('--panel-ar', pw + ' / ' + ph);
+    return { w: pw, h: ph, source: m ? 'panelShape' : 'telemetry.display' };
+  }
+  return null;                              // leave the CSS default in place
+}
+
+/** How much of the decoded file the panel's crop throws away, in the browser's own numbers. */
+function cropReport(natW, natH, boxW, boxH) {
+  if (!(natW > 0 && natH > 0 && boxW > 0 && boxH > 0)) { return ''; }
+  var scale = Math.max(boxW / natW, boxH / natH);
+  var shown = (boxW * boxH) / (natW * natH * scale * scale);
+  var pct = Math.round(shown * 100);
+  if (pct >= 99) { return ' · nothing cropped: same shape as the panel'; }
+  return ' · aspect-fill crops to ' + pct + '% of the frame — the wall never sees the rest';
+}
+
+function renderPreview() {
+  var s = state || {};
+  var v = s.video || {};
+  var pick = previewRecord(s);
+  var rec = pick.rec;
+  var note = $('prevNote');
+  var stage = $('prevStage');
+  var loadBtn = $('prevLoad');
+  var reloadBtn = $('prevReload');
+  // The stage takes the hung panel's shape before anything is put in it.
+  var panel = sizeStage(stage, s, v);
+
+  clear(note);
+  if (!rec) {
+    note.appendChild(el('span', null, 'Nothing has been displayed yet in this process.'));
+    dropStage(stage);
+    loadBtn.hidden = true; reloadBtn.hidden = true;
+    prevShown = ''; prevWanted = ''; prevLoaded = false;
+    ['prevAsset', 'prevBytes', 'prevProbe', 'prevPlay', 'prevGate'].forEach(function (id) {
+      fillCard(id, function () {});
+    });
+    return;
+  }
+
+  var type = str(rec.type);
+  var path = str(rec.pathOrUrl);
+  var url = type === 'web' ? str(rec.pathOrUrl) : assetUrl(path);
+  var stamp = str(rec.key) + '|' + path;
+  prevWanted = url;
+
+  note.appendChild(el('span', null, 'Showing ' + (type || '?') + ' · ' + pick.source
+      + (str(v.stage) ? ' · stage ' + str(v.stage) : '')
+      + (bool(rec.parked) ? ' · parked: the panel is dark, so this has not landed yet' : '')));
+
+  // Re-point only on an actual change of asset.
+  if (stamp !== prevShown) {
+    prevShown = stamp;
+    prevLoaded = false;
+    prevFailed = '';
+    dropStage(stage);
+  }
+
+  var isImage = type === 'image';
+  var isVideo = type === 'video';
+  // A cache artifact needs the token, and asking an <img> for a URL the frame will refuse produces a
+  // broken-image icon with no reason in it. Say the reason instead — the gate is Trusted Network, which
+  // is off on most frames by design.
+  var needsToken = url && url.indexOf('/cache/') === 0;
+  var gateShut = needsToken && (!bool((s.app || {}).trustedNetwork) || !token());
+  loadBtn.hidden = !(isVideo && !prevLoaded && !prevFailed && url && !gateShut);
+  reloadBtn.hidden = !(url && !gateShut && (isImage || prevLoaded));
+
+  if (gateShut && (isImage || isVideo)) {
+    stage.hidden = true;
+    var gs = $('prevSize');
+    clear(gs);
+    gs.appendChild(el('span', null, 'this asset lives in the media cache, and the cache is served only '
+        + 'with the frame’s Trusted Network switch on and the configuration token in this browser — '
+        + 'because those bytes are the library it fetched from Immich or Flickr, not something the '
+        + 'frame wrote about itself. Its facts below are still complete.'));
+  } else if (url && (isImage || (isVideo && prevLoaded)) && !stage.firstChild && !prevFailed) {
+    stage.hidden = false;
+    var madeFor = stamp;      // THIS render, not whatever is on the wall when the error arrives
+    var fail = function (what) {
+      // A decode can fail after the rotation has already moved on — the image that errored is then not
+      // the one on the panel, and clearing the stage would wipe the NEW asset's element and print the
+      // OLD asset's failure and download link.
+      if (madeFor !== prevShown) { return; }
+      prevFailed = what;
+      dropStage(stage);
+      stage.hidden = false;
+      // The frame does not transcode anything for anyone, so a file the browser cannot decode is the
+      // real state of the library, not an error to hide. Say what could not be rendered and hand over
+      // the bytes instead of leaving an empty box that looks like a bug in this page.
+      stage.appendChild(el('p', 'note', 'the browser could not ' + what + ' these bytes — the frame '
+          + 'stores what you sent and does no converting, so this is the asset as it is on disk. '
+          + 'A HEIC, AVIF or raw original is the usual reason: nothing here converts, and Android 4.4 '
+          + 'cannot decode those either.'));
+      var d = el('a', null, 'Save the file');
+      d.href = url + (url.indexOf('?') >= 0 ? '&' : '?') + 'dl=1';
+      stage.appendChild(d);
+    };
+    if (isImage) {
+      var img = el('img');
+      // Aspect-filled into a box with the panel's shape, which is what a centerCrop ImageView and Glide's
+      // centerCrop do to the same file. A letterboxed preview would flatter the asset and misreport the
+      // wall — the crop is the thing an operator is looking at, so the crop is what gets shown, and the
+      // caption says how much of the decode it throws away.
+      img.alt = str(rec.originalFileName) || str(rec.key);
+      img.addEventListener('error', function () { fail('render'); });
+      img.src = url;
+      prevEl = img;
+      stage.appendChild(img);
+    } else {
+      var vd = el('video');
+      vd.controls = true;
+      // The wall loops its clips — natively on TsPlayer, setLooping(true) on the platform player — so a
+      // preview that stops after one pass is showing something the frame never does. playsinline keeps
+      // an iPhone from stealing it into fullscreen.
+      vd.loop = true;
+      vd.playsInline = true;
+      vd.setAttribute('playsinline', '');
+      // Autoplay with a soundtrack is blocked by every current browser, and the clip is already here on
+      // an explicit press from the operator, so it starts muted and rolling; the controls carry unmute.
+      vd.muted = true;
+      vd.autoplay = true;
+      vd.preload = 'auto';
+      vd.addEventListener('error', function () { fail('play'); });
+      vd.src = url;
+      prevEl = vd;
+      stage.appendChild(vd);
+      // A gesture was spent to get here; if the engine still refuses to roll, say so rather than leave
+      // a still frame that looks like the file is broken.
+      var p = vd.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(function () {
+          var g = $('prevSize');
+          if (!g || gateShut) { return; }
+          g.appendChild(el('span', 'warn', ' · not rolling on its own — press play.'));
+        });
+      }
+    }
+  }
+
+  var sz = $('prevSize');
+  if (!gateShut) { clear(sz); }
+  if (!gateShut && prevFailed) {
+    // Without this branch the line under a failed render reads "loading bytes…" forever, directly
+    // contradicting the failure notice above it — and it keeps saying it on every poll, because the
+    // stage has no element left to measure.
+    sz.appendChild(el('span', 'warn', 'not decoded in this browser.'));
+  } else if (url && (isImage || prevLoaded)) {
+    var nat = stage.querySelector('img,video');
+    var nw = nat && (nat.naturalWidth || nat.videoWidth);
+    var nh = nat && (nat.naturalHeight || nat.videoHeight);
+    var bw = stage.clientWidth, bh = stage.clientHeight;
+    // The browser's own numbers, not the file's metadata: an unmapped type is never decoded here at all
+    // (the failure branch above says so), and a rotated clip's decoded size is not its container's.
+    sz.appendChild(el('span', null, (nw
+        ? 'decoded ' + nw + ' × ' + nh + ' px, aspect-filled into ' + bw + ' × ' + bh
+          + (panel ? ' inside the panel’s ' + panel.w + ' × ' + panel.h : '')
+        : 'loading bytes…')
+        + (nw ? cropReport(nw, nh, bw, bh) : '')
+        + ' · from ' + (path.indexOf(UPLOAD_STORE_DIR) >= 0 ? 'the upload store' : 'the media cache')
+        + (isVideo ? ' · loops, the way the frame loops it; starts muted because browsers block audible '
+            + 'autoplay — the controls unmute it' : '')));
+  } else if (isVideo) {
+    sz.appendChild(el('span', null, 'video is not loaded until you ask: this server has three worker '
+        + 'threads and closes every connection, so a streaming clip occupies one for its whole length. '
+        + 'It also answers no Range request, so a clip plays from the start and seeking in the player '
+        + 'will not work — that is the transport, not the file.'));
+  } else if (type === 'web') {
+    sz.appendChild(el('span', null, 'a web asset has no bytes — the frame renders this URL in its own '
+        + 'Android 4.4 WebView. '));
+    var a = el('a', null, 'open it in this browser');
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    sz.appendChild(a);
+  } else {
+    sz.appendChild(el('span', null, 'no preview available for this asset.'));
+  }
+
+  var cur = (s.media || {}).current || {};
+  // Only media.current carries backendId / originalFileName / local / sizeBytes — the panel and attempt
+  // records structurally do not — so borrowing them silently describes the rotation's selection under the
+  // panel asset's own key. Same source or labelled as different, never mixed.
+  var sameAsset = str(cur.key) && str(cur.key) === str(rec.key);
+  fillCard('prevAsset', function (a) {
+    fact(a, 'Type', type);
+    fact(a, 'Asset key', str(rec.key), 'mono');
+    fact(a, 'Backend', sameAsset ? str(cur.backendId) : undefined);
+    fact(a, 'Original file', sameAsset ? str(cur.originalFileName) : undefined);
+    fact(a, 'Source', sameAsset ? (cur.local === true ? 'local upload (played from disk)'
+        : (cur.local === false ? 'fetched from the backend' : undefined)) : undefined);
+    fact(a, 'Selected by rotation', sameAsset ? 'this asset' : (str(cur.key)
+        ? 'a different asset: ' + str(cur.key) : undefined),
+        sameAsset || !str(cur.key) ? null : 'warn');
+    fact(a, 'Catalog size (of the selection)', sameAsset ? fmtBytes(cur.sizeBytes) : undefined);
+    fact(a, 'Catalog dimensions (of the selection)',
+        sameAsset && num(cur.width, 0) ? cur.width + ' × ' + cur.height : undefined);
+    fact(a, 'Catalog duration (of the selection)',
+        sameAsset && num(cur.durationMs, -1) >= 0 ? fmtAge(cur.durationMs) : undefined);
+    fact(a, 'Page URL', str(rec.url));
+  });
+
+  if (type === 'web') {
+    // A page address is not a file on this frame, so the Bytes card would label the operator's URL
+    // "(media cache)" and call it an original artifact. Say what it is instead.
+    fillCard('prevBytes', function (b) {
+      fact(b, 'Address', str(rec.pathOrUrl));
+      fact(b, 'Bytes on this frame', 'none — a web asset has no file; the frame renders the address '
+          + 'in its own Android 4.4 WebView');
+    });
+  } else {
+  fillCard('prevBytes', function (b) {
+    fact(b, 'Path', path);
+    fact(b, 'Stage', str(rec.stage));
+    fact(b, 'Served at', url && url.indexOf('/files/') === 0
+        ? url + ' (upload store)' : (url ? url + ' (media cache)' : undefined));
+    // Worth printing side by side because they come from different places and the pair is the only way
+    // to tell an original from the backend's encode of it. `_fb` is the fallback artifact's name, at any
+    // rung and for either media type; stage is what the acquisition ladder recorded. When they point
+    // different ways the display path and the record disagree, which is worth seeing rather than
+    // asserting a verdict about — so the line names the pair and stops there.
+    // `_fb` is only meaningful on a cache artifact, whose name this app chose. An upload keeps the
+    // operator's own file name, and the sanitiser leaves underscores and dots alone — so a photo called
+    // holiday_fb.jpg is not the acquisition ladder's fallback rung, and saying it was would send
+    // somebody looking for a descent that never happened.
+    var fromCache = path.indexOf(UPLOAD_STORE_DIR) < 0;
+    var fb = fromCache && /_fb\.[a-z0-9]+$/i.test(path);
+    fact(b, 'Name says', path ? (fromCache
+        ? (fb ? 'fallback artifact (_fb)' : 'original artifact')
+        : 'uploaded file, named by whoever sent it') : undefined);
+    fact(b, 'Name and stage disagree',
+        (fb && str(rec.stage) === 'ORIGINAL')
+            ? 'path is a _fb artifact while the record says stage ORIGINAL' : undefined,
+        (fb && str(rec.stage) === 'ORIGINAL') ? 'warn' : null);
+  });
+  }
+
+  fillCard('prevProbe', function (p) {
+    fact(p, 'Codec', str(v.codec));
+    fact(p, 'Coded size', num(v.width, 0) ? v.width + ' × ' + v.height : undefined);
+    fact(p, 'Display rotation', v.rotation !== undefined ? v.rotation + '°' : undefined);
+    fact(p, 'Frame rate', num(v.fpsMilli, -1) > 0 ? fmtFloat(v.fpsMilli / 1000, 1) + ' fps' : undefined);
+    fact(p, 'Bit rate', fmtBitRate(v.bitRateBps));
+    fact(p, 'Macroblocks / s', num(v.macroblocksPerSecond, -1) > 0
+        ? Math.round(v.macroblocksPerSecond).toLocaleString('en-US') : undefined);
+    fact(p, 'Average frame', fmtBytes(v.avgFrameBytes));
+    fact(p, 'Peak frame', fmtBytes(v.peakFrameBytes));
+    fact(p, 'Player duration', num(v.durationMs, -1) >= 0 ? fmtAge(v.durationMs) : undefined);
+    fact(p, 'File duration', num(v.fileDurationMs, -1) >= 0 ? fmtAge(v.fileDurationMs) : undefined);
+    fact(p, 'Audio track', str(v.audioTrack));
+    fact(p, 'Rendered silent?', v.renderSilent === undefined ? undefined
+        : fmtBool(v.renderSilent, 'yes — shown as its still preview', 'no'),
+        v.renderSilent ? 'warn' : null);
+  });
+
+  fillCard('prevPlay', function (p) {
+    fact(p, 'On screen', fmtBool(v.onScreen, 'a clip is up', 'nothing of the sort'));
+    fact(p, 'Showing', str(v.showing));
+    fact(p, 'Engine', str(v.engine));
+    fact(p, 'Position', num(v.positionMs, -1) >= 0 ? fmtAge(v.positionMs) : undefined);
+    fact(p, 'Paint signal', v.paintSignal === undefined ? undefined
+        : fmtBool(v.paintSignal, 'this engine reports composited frames', 'this engine reports none'));
+    fact(p, 'Painted', v.painted === undefined ? 'not reported by this engine' : fmtBool(v.painted));
+    fact(p, 'Last frame', v.lastFrameAgeMs === undefined ? undefined : fmtAge(v.lastFrameAgeMs));
+    fact(p, 'Frame gap now', v.frameGapMs === undefined ? undefined
+        // -1 is FrameGapWindow.NO_GAP: nothing recorded yet. That is not the claim "never a gap",
+        // which is what a negative routed through fmtAge would say.
+        : (num(v.frameGapMs, -1) < 0 ? 'no record yet' : fmtAge(v.frameGapMs)));
+    fact(p, 'Frame gap worst', v.frameGapMaxMs === undefined ? undefined
+        : (num(v.frameGapMaxMs, -1) < 0 ? 'no record yet (not the same as smooth)'
+            : fmtAge(v.frameGapMaxMs)), num(v.frameGapMaxMs, 0) > 8000 ? 'warn' : null);
+    // Nested under video.loopPerf and published only on a debug build — reading them off the top of the
+    // video block would make these two rows dead code that never prints on any release frame.
+    var lp = v.loopPerf || {};
+    fact(p, 'Loop counters', lp.manualLoopRestarts === undefined && lp.engine === undefined
+        ? undefined : (str(lp.engine) + (lp.manualLoopRestarts !== undefined
+            ? ' · restarts ' + lp.manualLoopRestarts
+            + (num(lp.manualLoopCycleMs, -1) > 0 ? ', cycle ' + fmtAge(lp.manualLoopCycleMs) : '')
+            : '') + ' · debug builds only'));
+    fact(p, 'Panel shape', str(v.panelShape), str(v.panelShape) === 'unmeasured' ? 'warn' : null);
+    fact(p, 'Frame orientation', str(v.frameOrientation));
+  });
+
+  fillCard('prevGate', function (g) {
+    var gate = v.tsGate || {};
+    fact(g, 'TsPlayer supported', fmtBool(v.tsSupported));
+    fact(g, 'Library loaded', fmtBool(v.tsAvailable));
+    fact(g, 'Preferred for this frame', fmtBool(v.preferTsPlayer));
+    fact(g, 'Chosen now', str(v.engine));
+    fact(g, 'Media stack', str(v.playerImpl));
+    fact(g, 'Gate decided by', str(gate.decidedBy));
+    fact(g, 'Silicon', str(gate.silicon));
+    fact(g, 'Model profile', str(gate.modelProfile));
+    fact(g, 'Model allows', fmtBool(gate.modelAllows));
+    fact(g, 'Build flag', fmtBool(gate.buildFlag));
+    fact(g, 'Library loaded (gate)', fmtBool(gate.libraryLoaded));
+  });
+
+  var st = $('prevStamp');
+  clear(st);
+  st.appendChild(el('span', null, 'Every value above is a key /state already publishes; nothing here '
+      + 'fetches from a backend or adds a field. Refreshed ' + fmtTime(Date.now()) + '.'));
 }
 
 /* ---------------------------------------------------------------- Backends + Settings (one document) */
@@ -1590,6 +2038,9 @@ function wire() {
   });
   $('refreshBtn').addEventListener('click', function () { pollState(); });
   $('tokenBtn').addEventListener('click', openTokenDialog);
+  // A disclosure, not a link: tapping the pill once explains what the switch costs, tapping it again
+  // gets it out of the way. Keyboard-reachable through the button, announced by aria-expanded.
+  $('trustedState').addEventListener('click', toggleTrustedNote);
   $('tokenSave').addEventListener('click', saveTokenDialog);
   $('sheetClose').addEventListener('click', closeSheet);
   $('overlay').addEventListener('click', function (ev) { if (ev.target === $('overlay')) { closeSheet(); } });
@@ -1649,6 +2100,18 @@ function wire() {
   $('wdRun').addEventListener('click', function () { runWatchdogRung($('wdLevel').value); });
 
   $('logRefresh').addEventListener('click', loadLog);
+
+  $('prevLoad').addEventListener('click', function () { prevLoaded = true; renderPreview(); });
+  $('prevReload').addEventListener('click', function () {
+    // Reload, not unload: drop the element and put the same one back, because a <video> that already
+    // buffered keeps its old stream and the operator pressing this is asking for the file as it is now.
+    // prevLoaded stays true so a clip comes back as a clip rather than falling back to the Load button.
+    prevFailed = '';
+    prevShown = '';
+    var st = $('prevStage');
+    dropStage(st);
+    renderPreview();
+  });
   $('logMore').addEventListener('click', function () { logLines = Math.min(4000, logLines * 2); loadLog(); });
   $('logFollow').addEventListener('change', function () { logFollowChanged(this.checked); });
   $('captureReport').addEventListener('click', captureReport);

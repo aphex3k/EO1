@@ -2739,6 +2739,36 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
         return probeByCacheName.get(cacheFile.getName());
     }
 
+    /**
+     * The cached artifact named {@code name}, or null when there is no such thing to serve.
+     *
+     * <p>Nothing here resolves an asset key, opens a backend, or fetches a byte: the file must already be
+     * on disk in this generation's media cache, because the caller is a page asking to look at what the
+     * frame already has. Two bounds make that safe rather than an arbitrary-read primitive, and neither is
+     * invented for this route — {@link MediaCacheManager#isOwnedMediaCacheName} is the same existence-free
+     * ownership test eviction and privacy deletion already use, and its hex/UUID pattern cannot contain a
+     * slash or a {@code ..}, so there is no name to escape <em>into</em> a path. The second is the
+     * directory: the lookup is inside {@code mediaCacheDir} and nowhere else, which is the check
+     * {@link #removeFromCache} already applies before unlinking.
+     *
+     * <p>Part files (a download still streaming) are not served: they are not owned cache names, and half
+     * a file rendered as a preview would look like corrupt media rather than an in-flight transfer.
+     */
+    @Nullable
+    public File cachedMediaFile(@Nullable String name) {
+        if (!MediaCacheManager.isOwnedMediaCacheName(name)) {
+            return null;
+        }
+        File dir = mediaCacheDir;
+        if (dir == null) {
+            // Before the first rotation there is no cache directory published, and guessing one would
+            // be a path this method was not given.
+            return null;
+        }
+        File f = new File(dir, name);
+        return f.isFile() ? f : null;
+    }
+
     public int getVideoDurationMs(String assetKey) {
         if (assetKey == null) {
             return -1;

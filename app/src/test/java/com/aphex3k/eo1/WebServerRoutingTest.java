@@ -146,6 +146,44 @@ public class WebServerRoutingTest {
     }
 
     /**
+     * {@code /cache/<name>} is a prefix family with exactly one branch, and this is where "read-only by
+     * design" stops being a comment. The uploads family beside it splits into a get and a delete on a
+     * {@code /delete} suffix; the cache family must not, because the cache is the app's to reclaim and a
+     * second deletion path beside {@code MediaCacheManager}'s eviction would be a second answer to "what may
+     * be unlinked here".
+     *
+     * <p>The row that does the work is the last one: a {@code POST /cache/<name>/delete} — the exact shape a
+     * future contributor would add if someone asked for a "clear this from the cache" button — classifies as
+     * {@code cacheGet}, and the handler then refuses the verb, so there is nothing to delete and no route
+     * that quietly answers it. Add a {@code cacheDelete} branch and that assertion fails, which is the
+     * moment the gate tables above have to be re-read rather than left behind. Case-sensitivity is pinned
+     * beside it for the same reason: {@code /Cache/x.jpg} routing to the cache family would be an
+     * unauthenticated-looking spelling of a gated route.
+     */
+    @Test
+    public void theCacheFamilyIsReadOnlyAndNamedByItsPrefixAlone() {
+        assertEquals("cacheGet", WebServer.route("GET",
+                "/cache/178a4ea6-6675-49c7-be59-674b84987622.jpg"));
+        assertEquals("cacheGet", WebServer.route("GET", "/cache/178a4ea6-6675-49c7-be59-674b84987622_fb.mp4"));
+        // route() classifies by path for every verb; the dispatch refuses the wrong ones.
+        assertEquals("cacheGet", WebServer.route("POST", "/cache/a.jpg"));
+        assertEquals("cacheGet", WebServer.route("DELETE", "/cache/a.jpg"));
+        // A bare prefix is still the family: the handler resolves "" and answers 404.
+        assertEquals("cacheGet", WebServer.route("GET", "/cache/"));
+        // There is no delete half, and no near-miss spelling of the family.
+        assertEquals("cacheGet", WebServer.route("POST", "/cache/a.jpg/delete"));
+        assertEquals("unknown", WebServer.route("GET", "/cache"));
+        assertEquals("unknown", WebServer.route("GET", "/cache2/a.jpg"));
+        assertEquals("unknown", WebServer.route("GET", "/Cache/a.jpg"));
+        // A traversal-shaped path stays in the cache family rather than being re-resolved into the uploads
+        // one: route() matches the prefix and never looks inside the rest, so the name it hands the handler
+        // carries the slashes and the ownership test refuses it. Re-routing here would be a second router
+        // with different rules from the one the page talks to.
+        assertEquals("cacheGet", WebServer.route("POST", "/cache/../files/a.jpg/delete"));
+        assertEquals("fileDelete", WebServer.route("POST", "/files/a.jpg/delete"));
+    }
+
+    /**
      * {@code route()} classifies by path only, for every method: the verb gate lives in the dispatch, and
      * both halves are asserted here and at {@link #adminActionsArePostOnly}. A route key that quietly
      * became method-sensitive would break {@code WebUiContractTest}'s inventory (which asks {@code route}
@@ -307,6 +345,17 @@ public class WebServerRoutingTest {
      * {@code configDownload}'s whole purpose is to put that same document on the wire — its disclosure
      * rung is {@code configJson()} feeding {@code writeHead()}, not a handler method with the route's name
      * on it. A row with no anchor would be the test this table replaces.
+     *
+     * <p><b>{@code cacheGet} is the read in this table, and the only gated read on the server.</b> Nothing
+     * about it changes state, so there is no POST handler to anchor on; what the token authorises is the two
+     * calls that put the operator's library on the wire — {@code cachedMediaFile(}, which decides that a
+     * byte exists to serve, and {@code serveMedia(}, which sends them. It belongs here rather than in
+     * {@link #SAME_ORIGIN_ROUTES} because a GET has no side effect for a provenance check to protect, and
+     * because the two reads beside it that stay open ({@code crashGet}, {@code reportGet}) earn that by
+     * holding evidence a frame must still answer with while it is down; a media cache holding the library
+     * this frame fetched from Immich or Flickr does not. Position is the whole assertion for a read: a
+     * handler that resolves and streams first and asks for the token last answers 403 over a response whose
+     * body the client already holds, which is the same defect this test was widened to catch for the writes.
      */
     private static final String[][] TOKEN_GATED_ROUTES = {
         {"update", "handleUpdateUpload("},
@@ -316,6 +365,7 @@ public class WebServerRoutingTest {
         {"deviceName", "handleDeviceNamePost("},
         {"fontScale", "handleFontScalePost("},
         {"forgetMedia", "handleForgetPost("},
+        {"cacheGet", "controller.cachedMediaFile(", "serveMedia(os,"},
     };
 
     /**
@@ -455,6 +505,81 @@ public class WebServerRoutingTest {
         }
     }
 
+    /**
+     * The half of {@code cacheGet} the token row above cannot see: once the token <em>is</em> present, what
+     * may the caller read? Three rules, one per assertion group, and the failure each prevents is a
+     * different one.
+     *
+     * <p><b>One resolver.</b> The name is the caller's, so the route must reach exactly one directory —
+     * {@link MediaManager#cachedMediaFile}, whose first act is to refuse any name outside
+     * {@code MediaCacheManager}'s owned-cache pattern (that pattern's own coverage is
+     * {@code MediaCacheManagerTest#noNameTheOwnershipPatternAcceptsCanCarryAPath}). The reason this is
+     * asserted as an absence rather than a presence is that the plausible refactor is the dangerous one:
+     * "fall back to the uploads dir when it is not cached" is two lines, makes the preview work for more
+     * assets, and turns a bounded lookup into a read of any file the app can name — {@code /files/} already
+     * exists for uploads, so the fallback would buy nothing the page cannot already ask for.
+     *
+     * <p><b>A 404 that says which store it looked in.</b> "not found" would leave an operator holding the
+     * wrong question — an asset that left the cache (evicted, or a different frame) needs a different next
+     * move from one that was never fetched. And it must return: a 404 whose headers are followed by a body
+     * is a corrupted response, and the mutation that removes the {@code return;} keeps the honest text.
+     *
+     * <p><b>GET only, and refused before the token is spent.</b> {@code route()} answers for every verb, so
+     * the verb gate lives here; if it sat after {@code configGateError}, a wrong-verb request would have its
+     * token compared first, which is the one check on this route that a wrong answer about is worth
+     * logging a refusal over.
+     */
+    @Test
+    public void theCacheRouteReadsOneDirectoryAndRefusesEverythingElse() {
+        String body = handlerBody(readWebServer(), "cacheGet").replaceAll("\\s+", " ");
+
+        // The name comes out of the path after the family prefix, percent-decoded once, and nowhere else.
+        assertTrue("cacheGet no longer takes its name with urlDecode(segmentAfter(path, \"/cache/\", null))"
+                + " — re-read this row: a name taken from a query parameter would bypass the prefix that"
+                + " makes the ownership test meaningful.",
+                body.contains("urlDecode(segmentAfter(path, \"/cache/\", null))"));
+
+        assertTrue("cacheGet no longer resolves through controller.cachedMediaFile(name), so nothing"
+                + " bounds the name it was given.", body.contains("controller.cachedMediaFile(name)"));
+        // No second store, and no hand-built path that would skip the ownership test entirely.
+        for (String elsewhere : new String[] {"controller.uploadedFile(", "controller.crashDumpFile(",
+                "controller.reportFile(", "controller.uploadedDir(", "controller.crashDir(",
+                "controller.reportDir(", "new File(", "new FileInputStream("}) {
+            assertFalse("cacheGet now mentions " + elsewhere + " — a second directory or a hand-built path"
+                    + " is a second lookup the owned-name test does not cover, which is what turns a"
+                    + " preview route into an arbitrary read.", body.contains(elsewhere));
+        }
+
+        // The refusal names the store, and returns before anything is streamed.
+        int notFound = body.indexOf("send(os, 404, \"text/plain\", \"not in the media cache\")");
+        assertTrue("cacheGet's miss no longer says \"not in the media cache\": an operator comparing an"
+                + " evicted asset with one the frame never fetched is reading two different problems out of"
+                + " a bare \"not found\".", notFound >= 0);
+        int served = body.indexOf("serveMedia(os,");
+        assertTrue("cacheGet answers 404 and then falls through to the bytes — the client gets a 404 head"
+                + " over a body, and the route stops being a decision",
+                body.indexOf("return;", notFound) > notFound && body.indexOf("return;", notFound) < served);
+
+        // The token refusal is a real response, not just an early return.
+        assertTrue("cacheGet returns on the gate without sending the 403 that says why, so a page with no"
+                + " token gets a closed connection and no sentence to act on.",
+                body.contains("sendJson(os, 403, errorJson(cacheGate))"));
+
+        // GET only, ahead of the gate.
+        int verbCheck = body.indexOf("!method.equals(\"GET\")");
+        int notAllowed = body.indexOf("send(os, 405, \"text/plain\", \"method not allowed\")");
+        assertTrue("cacheGet no longer tests the GET verb — route() answers for every method, so without"
+                + " this a POST to the cache family is handled by a read path that never asked for one",
+                verbCheck >= 0);
+        assertTrue("cacheGet's verb check has no 405 behind it", verbCheck < notAllowed);
+        int gate = body.indexOf("configGateError(");
+        assertTrue("cacheGet compares the configuration token before testing the verb: a wrong verb should"
+                + " cost nothing, and a token-compared-then-refused request is the one log line an attacker"
+                + " can make this frame emit at will", verbCheck < gate);
+        assertTrue("the verb refusal must return before the gate",
+                body.indexOf("return;", verbCheck) < gate);
+    }
+
     // ------------------------------------------------------------------ content types
 
     @Test
@@ -507,22 +632,36 @@ public class WebServerRoutingTest {
             assertEquals("payload." + ext + " must stay unmapped", "application/octet-stream", type);
         }
 
-        // (2) fileGet: inline only for what a browser can render without interpreting it.
-        String fileGet = handlerBody(readWebServer(), "fileGet").replaceAll("\\s+", " ");
-        assertTrue("fileGet no longer derives previewability from the content type it is about to send"
-                        + " (image/, video/, text/ only). A hard-coded allowlist of extensions, or"
-                        + " inlining by default, re-opens the sniffing hole half (3) alone cannot close.",
-                fileGet.contains("boolean previewable = type.startsWith(\"image/\")"
+        // (2) The inline rule, which now lives in one method that both media routes call — so it cannot
+        // be applied one way to an upload and another way to a cache artifact, which is the only way the
+        // sniffing hole can reopen while both routes still look correct in isolation.
+        String src = readWebServer();
+        String rule = serveMediaBody(src);
+        assertTrue("the shared media rule no longer derives previewability from the content type it is"
+                        + " about to send (image/, video/, text/ only). A hard-coded allowlist of"
+                        + " extensions, or inlining by default, re-opens the sniffing hole half (3) alone"
+                        + " cannot close.",
+                rule.contains("boolean previewable = type.startsWith(\"image/\")"
                         + " || type.startsWith(\"video/\") || type.startsWith(\"text/\")"));
-        int previewableAt = fileGet.indexOf("boolean previewable");
-        int streamAt = fileGet.indexOf("streamFile(");
+        int previewableAt = rule.indexOf("boolean previewable");
+        int streamAt = rule.indexOf("streamFile(");
         assertTrue("the preview decision must be made before the bytes are streamed",
                 previewableAt >= 0 && previewableAt < streamAt);
         assertTrue("the disposition argument must be conditioned on !previewable, so anything that is"
                 + " not previewable carries Content-Disposition: attachment (?dl=1 forces it for the"
-                + " rest) — found: " + fileGet.substring(streamAt,
-                        Math.min(fileGet.length(), streamAt + 220)),
-                fileGet.contains("(\"1\".equals(params.get(\"dl\")) || !previewable) ? f.getName() : null"));
+                + " rest) — found: " + rule.substring(streamAt,
+                        Math.min(rule.length(), streamAt + 220)),
+                rule.contains("(\"1\".equals(params.get(\"dl\")) || !previewable) ? f.getName() : null"));
+        // Both routes must go through it. A second streamFile call in either case is a second decision.
+        for (String key : new String[] {"fileGet", "cacheGet"}) {
+            String body = handlerBody(src, key).replaceAll("\\s+", " ");
+            assertTrue(key + " no longer routes its response through the shared inline rule, so the two"
+                    + " media routes can now disagree about what is safe to render inline.",
+                    body.contains("serveMedia(os,"));
+            assertFalse(key + " streams bytes directly beside calling the shared rule — that second call"
+                    + " is an inline decision the rule above does not cover.",
+                    body.contains("streamFile(os,"));
+        }
 
         // (3) writeHead: the header is appended, in live code, and outside every branch.
         String head = writeHeadBody(readWebServer());
@@ -597,13 +736,13 @@ public class WebServerRoutingTest {
      */
     @Test
     public void uploadsAreInlineAndEvidenceStillDownloads() {
-        String uploads = handlerBody(readWebServer(), "fileGet");
-        assertTrue("the uploaded-file route must pass a disposition that depends on ?dl=1",
-                uploads.contains("\"1\".equals(params.get(\"dl\"))"));
+        String rule = serveMediaBody(readWebServer());
+        assertTrue("the media route must pass a disposition that depends on ?dl=1",
+                rule.contains("\"1\".equals(params.get(\"dl\"))"));
         assertTrue("?dl=1 must be the argument to the stream call, not a decision made elsewhere",
-                uploads.indexOf("streamFile(") < uploads.indexOf("\"1\".equals(params.get(\"dl\"))"));
+                rule.indexOf("streamFile(") < rule.indexOf("\"1\".equals(params.get(\"dl\"))"));
         assertTrue("without the null branch the file is always an attachment and the preview cannot"
-                + " render it", uploads.contains(": null"));
+                + " render it", rule.contains(": null"));
 
         String crash = handlerBody(readWebServer(), "crashGet");
         String report = handlerBody(readWebServer(), "reportGet");
@@ -616,6 +755,23 @@ public class WebServerRoutingTest {
     }
 
     // ------------------------------------------------------------------ helpers
+
+    /**
+     * The body of {@code serveMedia}, the one place that decides whether media is served inline. Read
+     * from source rather than reimplemented, like {@link #handlerBody}: the rule this guards is a security
+     * rule, and a test that models it instead of reading it would keep passing after the rule changed.
+     */
+    private static String serveMediaBody(String src) {
+        String marker = "private void serveMedia(";
+        int at = src.indexOf(marker);
+        assertTrue("WebServer.java has no serveMedia — the inline/attachment rule is back to being written"
+                + " per route, which means the upload route and the cache route can disagree about what a"
+                + " browser may render, and each looks correct on its own.", at >= 0);
+        int end = src.indexOf("\n    }\n", at);
+        assertTrue("serveMedia is not a closable method — re-read this helper before trusting it.",
+                end > at);
+        return src.substring(at, end).replaceAll("\\s+", " ");
+    }
 
     /**
      * The dispatch block for one route key: from its {@code case} label to the next one. Reading the

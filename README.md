@@ -204,21 +204,30 @@ Every frame runs one, from the first launch, with no setting that turns it off. 
 **80** and falls back to **8080** when binding fails — which it does for a sideloaded install, where
 the low port answers `EACCES` — and both its own header and `/state`'s `app.webPort` report which one
 won. It is plain HTTP with no login, reachable by anything on the LAN: **treat the network as the
-perimeter.** It is one static shell with five tabs — **Info**, **Backends**, **Files**, **Settings**,
-**Diagnostics** — that reads everything from the JSON routes, and it is written for a phone rather than
-for the frame that serves it. An uploaded file is served **inline** only when its type is one a browser
-draws rather than runs — `image/*`, `video/*`, `text/*` — so the page previews the newest upload and
-reads a sidecar report instead of saving them; anything else, including any extension the frame's
-content-type map does not know, stays a **download**, because those bytes would otherwise be sniffed
-into something executable at the frame's own origin, which is the origin that holds the configuration
-token. Every response also carries `X-Content-Type-Options: nosniff` for the same reason. The buttons
-that *should* download carry `?dl=1`, and crash and diagnostics reports always arrive as attachments.
-The frame's screen is the gallery; the page is the loading dock, and a preview wall for what is safe to
-preview.
+perimeter.** It is one static shell with six tabs — **Info**, **Preview**, **Backends**, **Files**,
+**Settings**, **Diagnostics** — that reads everything from the JSON routes, and it is written for a phone
+rather than for the frame that serves it. **Preview** is the one that looks at the wall: the stage takes
+the hung panel's own aspect ratio and aspect-fills it the way the panel does — `centerCrop` for images,
+`aspectScale` about the view centre for video — so what you see is the crop the wall makes, not a
+friendlier letterboxed version, and the caption states how much of the decode that crop discards. Clips
+and animated images loop, because the frame loops them. Every fact the app already publishes about the
+asset sits beside it, and the page asks the frame for no byte it does not already have on disk. A
+photograph loads by itself; a clip waits for *Load video preview*, because a streaming video occupies one
+of the frame's three web workers for its whole length and the server answers no partial request, so a clip
+is one sequential read rather than a player with a scrubber. An uploaded or cached file
+is served **inline** only when its type is one a browser draws rather than runs — `image/*`, `video/*`,
+`text/*` — so the page previews the newest upload and reads a sidecar report instead of saving them;
+anything else, including any extension the frame's content-type map does not know — which covers an
+original named `.heic` on the wall as honestly as an odd upload — stays a **download**, because those bytes
+would otherwise be sniffed into something executable at the frame's own origin, which is the origin that
+holds the configuration token. Every response also carries `X-Content-Type-Options: nosniff` for the same
+reason. The buttons that *should* download carry `?dl=1`, and crash and diagnostics reports always arrive
+as attachments. The frame's screen is the gallery; the page is the loading dock, and a preview wall for
+what is safe to preview.
 
 | Needs | Routes |
 |---|---|
-| Nothing | upload, files, delete, control (next/screen/brightness/config), state (with `?skip=` for the blocks a phone does not display), boot, logs, crashes, reports, *Capture now*, health |
+| Nothing | upload, files, delete, control (next/screen/brightness/config), state (with `?skip=` for the blocks a phone does not display), boot, logs, crashes, reports, *Capture now*, health, and a read of the media cache the **Preview** tab shows the wall from (`GET /cache/<name>` — one cached artifact by name, no delete beside it) |
 | *Trusted Network* **+** the per-device token | `/config`, config download and import, `POST /update`, `POST /devicename` |
 | Debug builds only | `keyevent`, `watchdog`, `action=show` |
 

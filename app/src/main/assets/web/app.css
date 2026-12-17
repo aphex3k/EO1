@@ -89,16 +89,37 @@ a { color: var(--accent); }
 
 .identRight { display: flex; align-items: center; gap: 6px; flex: none; }
 
+/* The pill is a button: it opens the explanation of what the switch implies. A little shorter than the
+   44px body targets because it sits in a two-line header, and it gets a pressed state so it does not
+   read as a badge that happens to be tappable. */
 .pill {
   font-size: 11px;
-  padding: 3px 8px;
+  min-height: 34px;
+  padding: 3px 10px;
   border-radius: 999px;
   border: 1px solid var(--line);
+  background: none;
   color: var(--fg2);
   white-space: nowrap;
+  cursor: pointer;
 }
+
+.pill[aria-expanded="true"] { background: var(--bg3); }
 .pill.on { color: var(--ok); border-color: var(--ok); }
 .pill.off { color: var(--warn); border-color: var(--warn); }
+
+.trustnote {
+  margin: 0 12px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--warn);
+  border-radius: 8px;
+  background: var(--bg2);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.trustnote b { color: var(--fg); }
 
 /* ---------- tabs ---------- */
 
@@ -329,6 +350,35 @@ textarea { width: 100%; resize: vertical; }
   border-radius: 8px;
   display: block;
 }
+
+/* The Preview stage is the panel: the same aspect ratio as the hung frame, and the same crop. The app
+   puts images in a centerCrop ImageView (and Glide centerCrop) and videos through TextureVideoView's
+   aspectScale = max(vw/iw, vh/ih) about the view's centre — which is exactly CSS object-fit: cover at
+   its default 50% 50% position, so this box shows what the wall shows rather than a friendlier
+   letterboxed version of it. --panel-ar is set from /state's panelShape, falling back to
+   telemetry.display, by app.js. */
+.stage {
+  aspect-ratio: var(--panel-ar, 9 / 16);
+  max-height: 68vh;
+  max-width: 100%;
+  width: auto;
+  height: 68vh;
+  margin: 8px auto;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #000;
+  position: relative;
+}
+
+.stage img, .stage video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  display: block;
+}
+
 
 .badge {
   font-size: 11px;
