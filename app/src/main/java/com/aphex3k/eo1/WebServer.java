@@ -1126,11 +1126,12 @@ public class WebServer {
         o.addProperty("buildSummary", summary == null ? "" : summary);
         o.addProperty("uiEtag", WebAssets.entityTag());
         JsonObject caps = new JsonObject();
-        caps.addProperty("maxParts", MAX_UPLOAD_PARTS);
         caps.addProperty("maxBytesPerFile", MAX_UPLOAD_BYTES);
         caps.addProperty("maxBytesTotal", MAX_UPLOAD_TOTAL_BYTES);
-        // No warnParts: the page warns at exactly maxParts, and a second key naming the same number is
-        // one more field whose producer and consumer can disagree.
+        // MAX_UPLOAD_PARTS is deliberately not published. The page sends exactly one part per request,
+        // so the part cap cannot be reached from it and there is nothing here for a client to warn
+        // about; a published field no one reads is the dead shape this repo deletes. The route still
+        // enforces it — a route is not a client.
         o.add("upload", caps);
         String reboot = bootNoteForReboot();
         if (reboot != null) {

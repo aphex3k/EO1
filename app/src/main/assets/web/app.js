@@ -318,11 +318,10 @@ function renderBoot() {
     // Key names come from bootJson()'s "upload" block. Reading a name the server never sends prints "?"
     // in a sentence whose whole job is to state a limit — which is how issue #133 started.
     note.appendChild(el('span', null,
-        'Files go one at a time, so a batch that loses its way loses one photo rather than the whole '
-        + 'set. The frame itself refuses more than ' + num(caps.maxParts, 32) + ' files in a single '
-        + 'request, ' + fmtBytes(caps.maxBytesPerFile) + ' in one file or '
-        + fmtBytes(caps.maxBytesTotal) + ' in one request — limits this page reads from the frame '
-        + 'rather than from a manual.'));
+        'Files go one at a time, so an interrupted transfer costs one photo rather than the set — the '
+        + 'frame takes up to ' + fmtBytes(caps.maxBytesPerFile) + ' in one file and '
+        + fmtBytes(caps.maxBytesTotal) + ' in one request, read from the frame rather than copied '
+        + 'into this page.'));
   }
   renderBootWarnings();
 }
@@ -1288,17 +1287,6 @@ function renderQueue() {
         + (failed ? ' · ' + failed + ' failed' : '')
         + (done ? ' · ' + done + ' sent' : '')
         + (uploading ? '' : '. Nothing has been sent until you press Start.')));
-    // Said at pick time, before a byte moves: #133 asked for the 32-file limit to be visible the moment
-    // an oversized selection is made, and an operator who learns it from a manual mid-transfer has
-    // already lost the batch. The cap is not a failure here — files go one per request — but the
-    // operator should still see that the frame would have refused this as a single request.
-    var cap = ((boot || {}).upload || {}).maxParts;
-    if (cap && queue.length > cap) {
-      note.appendChild(el('span', 'warn', ' ' + queue.length + ' is more than the ' + cap
-          + ' files this frame accepts in one request. Sent as one batch that would have been refused '
-          + 'outright and nothing would have been saved; here each file goes on its own, so all '
-          + queue.length + ' will be sent and a dropped transfer costs one photo, not the set.'));
-    }
   }
   // One rule, one place. Disabling Start inside runQueue() and then calling renderQueue() two
   // statements later recomputed it from the still-queued files and re-enabled the button on every item,
