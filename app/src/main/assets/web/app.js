@@ -725,6 +725,21 @@ function fmtBitRate(bps) {
   return (bps / 1e6).toFixed(1) + ' Mbit/s';
 }
 
+var PREVIEW_CARDS = ['prevAsset', 'prevBytes', 'prevProbe', 'prevPlay', 'prevGate'];
+
+/**
+ * Hides a Preview card whose fact list came out empty. An empty bordered box under a heading reads as a
+ * panel that lost its data, and on a frame that has not drawn anything yet — just restarted, or in quiet
+ * hours — five of them read as a broken page rather than as "nothing to say about nothing".
+ */
+function trimEmptyCards() {
+  PREVIEW_CARDS.forEach(function (id) {
+    var dl = $(id);
+    var card = dl && dl.closest ? dl.closest('.card') : null;
+    if (card) { card.hidden = !dl.firstChild; }
+  });
+}
+
 /**
  * Sizes the stage to the panel and says so.
  *
@@ -778,9 +793,8 @@ function renderPreview() {
     dropStage(stage);
     loadBtn.hidden = true; reloadBtn.hidden = true;
     prevShown = ''; prevWanted = ''; prevLoaded = false;
-    ['prevAsset', 'prevBytes', 'prevProbe', 'prevPlay', 'prevGate'].forEach(function (id) {
-      fillCard(id, function () {});
-    });
+    PREVIEW_CARDS.forEach(function (id) { fillCard(id, function () {}); });
+    trimEmptyCards();
     return;
   }
 
@@ -1046,6 +1060,7 @@ function renderPreview() {
   clear(st);
   st.appendChild(el('span', null, 'Every value above is a key /state already publishes; nothing here '
       + 'fetches from a backend or adds a field. Refreshed ' + fmtTime(Date.now()) + '.'));
+  trimEmptyCards();
 }
 
 /* ---------------------------------------------------------------- Backends + Settings (one document) */
