@@ -900,7 +900,12 @@ function renderPreview() {
 
   var sz = $('prevSize');
   if (!gateShut) { clear(sz); }
-  if (!gateShut && prevFailed) {
+  // When the gate is shut the paragraph above already says everything true. Without this first branch
+  // the caption chain below still ran and appended "loading bytes… · from the media cache" straight
+  // onto the end of it — a size line claiming a pending load for media that will never be requested.
+  if (gateShut) {
+    /* the disclosure above is the whole statement */
+  } else if (prevFailed) {
     // Without this branch the line under a failed render reads "loading bytes…" forever, directly
     // contradicting the failure notice above it — and it keeps saying it on every poll, because the
     // stage has no element left to measure.
