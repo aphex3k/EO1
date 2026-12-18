@@ -355,6 +355,70 @@ from about 2013, and the app adds current roots to it for its own connections �
 [docs/TRUST.md](docs/TRUST.md). The server does **not** have to weaken itself: TLS 1.2 is enabled on
 the frame side, forward secrecy is kept, and what remains is a matter of which gate your host trips.
 
+### Known issue: some videos play corrupted
+
+Some clips from an Immich server start clean and turn into a mosaic of large blocky, posterised colour
+patches about a second in, and stay that way for the rest of the clip. The same file plays correctly on
+a computer, and decodes without a single error if you download it. **Nothing is wrong with your file —
+the frame did not show it.**
+
+Two of the frame's routing rules hand a video to Immich's `GET /api/assets/<id>/video/playback`
+endpoint instead of the original: a video track above 15 Mbit/s, and any clip whose shape is not the
+panel's (on a portrait-hung frame, that is *every* landscape clip). That endpoint answers with a server
+transcode, and a transcode can be **fewer bytes and harder to decode at the same time.** Measured on
+the frame's own two cached copies of one affected asset (27 MB original, 2.9 MB transcode):
+
+| | the original you uploaded | the transcode the frame showed |
+|---|---|---|
+| H.264 profile / level | High / 4.0 | High / **5.0** |
+| B-frames | none | **3-deep reorder** |
+| pictures held as references | 1 | **5** |
+| recovery points (IDR) | one every 30 frames | **one for the entire clip** |
+| video bitrate | 15.8 Mbit/s | 2.3 Mbit/s |
+| frame rate | 29.97 | ~16 |
+
+These boards carry 2013-generation video decoders, and High profile at level 5.0 with a five-frame
+reference pool is beyond anything this hardware has ever been measured with. The reason the corruption
+does not clear itself is the fourth row: the transcode holds **one** recovery point, so once the decode
+goes wrong there is nothing left to reset it and the remaining frames are all error-concealment. Their
+originals, by contrast, carry a recovery point every second — which is why the same content is fine
+until it is re-encoded. Sampled across 16 transcodes cached on one EO2: **11 were High / level 5.0**,
+most with only 1 to 3 recovery points for the whole file.
+
+Three things make this hard to see coming, and they are worth knowing before you spend an evening on
+your library:
+
+- The frame's header probe reads coded size, rotation, frame rate and byte total from the file's
+  `moov`. It never reads the codec **profile, level or B-frame structure**, so no rule in this app can
+  see the property that broke playback — the rule that chose the transcode was comparing bitrates, and
+  on that measure the transcode looked better.
+- On the page, in `/state` and on the debug board the only thing naming the bytes on the wall is the
+  **file name**: a `_fb` suffix means you are looking at the server's transcode. The word `ORIGINAL`
+  printed beside it is the display ladder's rung, not the source, and it prints `ORIGINAL` for a
+  transcode too.
+- Transcode downloads are exempt from the checksum-and-size validation applied to originals — the code
+  assumes they are always re-fetched — so a transcode the frame cannot decode is not retried; it is
+  reused from the cache until the cache evicts it.
+
+**What you can do today: transcode less.** Your Immich server's video transcoding settings (target
+resolution, preferred codec, bitrate or quality, and whether transcoding runs at all) decide the
+artifact every frame receives. Leaving 1080p H.264 originals alone makes the frames show the file you
+uploaded, and then the only remaining failure is the honest one: a clip above 15 Mbit/s plays slowly
+instead of corrupted. That is a server setting, not an app setting, and it affects every client of that
+server.
+
+To check your own library (EO2, `adb` as root):
+
+```bash
+adb shell ls -l /data/data/com.aphex3k.eo1/cache/ | grep _fb.mp4
+adb pull /data/data/com.aphex3k.eo1/cache/<asset-id>_fb.mp4 .
+ffprobe -v error -show_entries stream=profile,level,has_b_frames <asset-id>_fb.mp4
+```
+
+`profile=High level=50 has_b_frames=3` is the shape in the table. What is **not** established is which
+of those three differences the decoder actually chokes on — settling that needs a decode on the board,
+and no measurement available here can decide it.
+
 ## Add a Flickr stream (optional)
 
 One credential and one address, and no server of yours: a Flickr **application key** (free for
