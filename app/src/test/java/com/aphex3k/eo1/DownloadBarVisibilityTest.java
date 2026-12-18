@@ -34,14 +34,14 @@ public class DownloadBarVisibilityTest {
     @Test
     public void bytesFromACountedDownloadWithAKnownLengthShowTheirFraction() {
         assertEquals(DownloadBarAction.SHOW, MainActivity.downloadBarAction(
-                DownloadBarSignal.TRANSFER_PROGRESS, 620, true));
+                DownloadBarSignal.TRANSFER_PROGRESS, 620, true, true));
     }
 
     /** The first race: the event passed the socket-thread gate, but the cycle closed behind it. */
     @Test
     public void bytesFromADownloadThatIsNoLongerCountedCannotReopenTheBar() {
         assertEquals(DownloadBarAction.HIDE, MainActivity.downloadBarAction(
-                DownloadBarSignal.TRANSFER_PROGRESS, 620, false));
+                DownloadBarSignal.TRANSFER_PROGRESS, 620, false, true));
     }
 
     /**
@@ -52,13 +52,49 @@ public class DownloadBarVisibilityTest {
     @Test
     public void bytesWithNoFractionClearThePreviousTransfersFillRatherThanKeepIt() {
         assertEquals(DownloadBarAction.HIDE, MainActivity.downloadBarAction(
-                DownloadBarSignal.TRANSFER_PROGRESS, -1, true));
+                DownloadBarSignal.TRANSFER_PROGRESS, -1, true, true));
     }
 
     @Test
     public void bytesWithNoFractionAndNothingCountedHideTheBar() {
         assertEquals(DownloadBarAction.HIDE, MainActivity.downloadBarAction(
-                DownloadBarSignal.TRANSFER_PROGRESS, -1, false));
+                DownloadBarSignal.TRANSFER_PROGRESS, -1, false, true));
+    }
+
+    // --- the rotation's licence to draw, which is the bar's whole meaning ------------------------
+
+    /**
+     * A counted download that the panel is not waiting on draws nothing. This is the report the bar used
+     * to answer with: a white strip for every transfer, so an operator could not tell a frame that is
+     * behind from one merely staging its next asset early — which is the normal, healthy case.
+     */
+    @Test
+    public void bytesFromADownloadTheRotationIsNotWaitingOnDrawNothing() {
+        assertEquals(DownloadBarAction.HIDE, MainActivity.downloadBarAction(
+                DownloadBarSignal.TRANSFER_PROGRESS, 620, true, false));
+    }
+
+    /**
+     * The same bytes after the tick expired draw. Nothing else about the transfer changed: what changed is
+     * that the panel is now overdue for the asset this download is the reason for.
+     */
+    @Test
+    public void bytesFromADownloadStillRunningWhenTheTimerExpiredDraw() {
+        assertEquals(DownloadBarAction.SHOW, MainActivity.downloadBarAction(
+                DownloadBarSignal.TRANSFER_PROGRESS, 620, true, true));
+    }
+
+    /**
+     * A licence that closes while bytes are still moving takes the bar with it, rather than leaving a
+     * fraction of a superseded wait standing on the wall. A progress event is what notices, and reads
+     * arrive continuously for as long as a body is open.
+     */
+    @Test
+    public void theBarComesDownWhenThePanelStopsBeingLateEvenThoughBytesStillMove() {
+        assertEquals(DownloadBarAction.SHOW, MainActivity.downloadBarAction(
+                DownloadBarSignal.TRANSFER_PROGRESS, 400, true, true));
+        assertEquals(DownloadBarAction.HIDE, MainActivity.downloadBarAction(
+                DownloadBarSignal.TRANSFER_PROGRESS, 420, true, false));
     }
 
     // --- terminal events, which speak for a transfer and not for the one on screen ---------------
@@ -70,27 +106,35 @@ public class DownloadBarVisibilityTest {
         // contentLength/contentLength), and with the fill clamped to a maximum, letting a small transfer's end
         // draw 100% would pin the bar at full for the rest of a window a larger one is still filling.
         assertEquals(DownloadBarAction.UNCHANGED, MainActivity.downloadBarAction(
-                DownloadBarSignal.TRANSFER_FINISHED, 1000, true));
+                DownloadBarSignal.TRANSFER_FINISHED, 1000, true, true));
+        // And not with the licence off either. The licence lives inside the progress branch on purpose: a
+        // finish that hid would zero the in-flight clocks of the transfer still streaming, which is the
+        // bug this cell and AGENTS.md's "downloadBytesCounted does not consult it" both forbid.
+        assertEquals(DownloadBarAction.UNCHANGED, MainActivity.downloadBarAction(
+                DownloadBarSignal.TRANSFER_FINISHED, 1000, true, false));
     }
 
     /** With nothing else up, the finish is the end of the window. */
     @Test
     public void aFinishedTransferWithNothingElseCountedHidesTheBar() {
         assertEquals(DownloadBarAction.HIDE, MainActivity.downloadBarAction(
-                DownloadBarSignal.TRANSFER_FINISHED, 1000, false));
+                DownloadBarSignal.TRANSFER_FINISHED, 1000, false, true));
     }
 
     /** A close is an edge, not a verdict: if another transfer is counted, this is not the last. */
     @Test
     public void aCloseThatFindsANewerDownloadCountedStandsAside() {
         assertEquals(DownloadBarAction.UNCHANGED, MainActivity.downloadBarAction(
-                DownloadBarSignal.CYCLE_CLOSED, 0, true));
+                DownloadBarSignal.CYCLE_CLOSED, 0, true, true));
+        assertEquals("the licence grants no close power over a transfer that is still counted",
+                DownloadBarAction.UNCHANGED, MainActivity.downloadBarAction(
+                        DownloadBarSignal.CYCLE_CLOSED, 0, true, false));
     }
 
     @Test
     public void theLastCloseEndsTheWindow() {
         assertEquals(DownloadBarAction.HIDE, MainActivity.downloadBarAction(
-                DownloadBarSignal.CYCLE_CLOSED, 0, false));
+                DownloadBarSignal.CYCLE_CLOSED, 0, false, true));
     }
 
     // --- the orderings, walked ------------------------------------------------------------------
@@ -103,11 +147,11 @@ public class DownloadBarVisibilityTest {
     @Test
     public void aStoodAsideCloseIsFollowedByTheLastDownloadsOwn() {
         assertEquals(DownloadBarAction.UNCHANGED, MainActivity.downloadBarAction(
-                DownloadBarSignal.CYCLE_CLOSED, 0, true));
+                DownloadBarSignal.CYCLE_CLOSED, 0, true, true));
         assertEquals(DownloadBarAction.SHOW, MainActivity.downloadBarAction(
-                DownloadBarSignal.TRANSFER_PROGRESS, 400, true));
+                DownloadBarSignal.TRANSFER_PROGRESS, 400, true, true));
         assertEquals(DownloadBarAction.HIDE, MainActivity.downloadBarAction(
-                DownloadBarSignal.CYCLE_CLOSED, 0, false));
+                DownloadBarSignal.CYCLE_CLOSED, 0, false, true));
     }
 
     /**
@@ -118,11 +162,11 @@ public class DownloadBarVisibilityTest {
     @Test
     public void aChunkedDownloadFollowingAFinishedKnownLengthOneDoesNotKeepItsFill() {
         assertEquals(DownloadBarAction.SHOW, MainActivity.downloadBarAction(
-                DownloadBarSignal.TRANSFER_PROGRESS, 620, true));
+                DownloadBarSignal.TRANSFER_PROGRESS, 620, true, true));
         assertEquals(DownloadBarAction.UNCHANGED, MainActivity.downloadBarAction(
-                DownloadBarSignal.CYCLE_CLOSED, 0, true));
+                DownloadBarSignal.CYCLE_CLOSED, 0, true, true));
         assertEquals(DownloadBarAction.HIDE, MainActivity.downloadBarAction(
-                DownloadBarSignal.TRANSFER_PROGRESS, -1, true));
+                DownloadBarSignal.TRANSFER_PROGRESS, -1, true, true));
     }
 
     // --- the in-flight clocks, which answer the same two questions differently -------------------
@@ -158,7 +202,7 @@ public class DownloadBarVisibilityTest {
     public void undeclaredLengthBytesStillStampEvenThoughTheyDrawNothing() {
         assertTrue(MainActivity.downloadBytesCounted(DownloadBarSignal.TRANSFER_PROGRESS, true));
         assertEquals(DownloadBarAction.HIDE, MainActivity.downloadBarAction(
-                DownloadBarSignal.TRANSFER_PROGRESS, -1, true));
+                DownloadBarSignal.TRANSFER_PROGRESS, -1, true, true));
     }
 
     // --- the value, not just the action ----------------------------------------------------------
@@ -197,10 +241,10 @@ public class DownloadBarVisibilityTest {
         assertEquals("the last data read is the one that says 100%",
                 1000, MainActivity.downloadBarPermille(length, length));
         assertEquals(DownloadBarAction.SHOW, MainActivity.downloadBarAction(
-                DownloadBarSignal.TRANSFER_PROGRESS, 1000, true));
+                DownloadBarSignal.TRANSFER_PROGRESS, 1000, true, true));
         assertEquals("the terminal -1 read repeats those totals and changes nothing",
                 DownloadBarAction.UNCHANGED, MainActivity.downloadBarAction(
-                        DownloadBarSignal.TRANSFER_FINISHED, 1000, true));
+                        DownloadBarSignal.TRANSFER_FINISHED, 1000, true, true));
         assertEquals(1000, MainActivity.downloadBarFill(1000, 994));
         assertEquals("and a fill cannot exceed the window it belongs to",
                 1000, MainActivity.downloadBarFill(1000, 1000));
@@ -217,7 +261,7 @@ public class DownloadBarVisibilityTest {
         shown = MainActivity.downloadBarFill(900, shown);
         assertEquals(900, shown);
         assertEquals(DownloadBarAction.HIDE, MainActivity.downloadBarAction(
-                DownloadBarSignal.CYCLE_CLOSED, 0, false));
+                DownloadBarSignal.CYCLE_CLOSED, 0, false, true));
         shown = -1;                                       // hideDownloadBar()'s reset
         assertEquals("the next transfer starts from nothing, not from the last one's 90%",
                 5, MainActivity.downloadBarFill(5, shown));

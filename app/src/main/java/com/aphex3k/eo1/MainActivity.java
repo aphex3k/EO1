@@ -591,6 +591,22 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     /** Last byte-level progress event; lets a dead download stop counting as "in flight". */
     private volatile long downloadProgressAtMs = 0L;
     /**
+     * Whether the rotation has asked for an asset that has not reached the panel yet — the bar's licence to
+     * draw. Raised by {@link #requestNextAsset()} (every path that asks for a display) and cleared by the
+     * two seams that make the wall current ({@link #noteDisplayProven}, {@link #noteDisplayUnchanged}).
+     *
+     * <p>Without it the bar reports <em>any</em> counted download, including a fetch the panel is no longer
+     * waiting on, and the operator cannot tell a frame that is behind from one merely filling its cache
+     * ahead of the next tick. Counted transfers only come from the display path, so this is what keeps the
+     * bar a statement about lateness rather than about network activity.
+     *
+     * <p>It stays true on a frame that cannot land a display at all — an empty pool, an outage, a library
+     * whose every asset fails — because a rotation it asked for really is still outstanding. Read it
+     * beside {@code watchdog.nothingToDisplay} and {@code network.available}, which is why both of those
+     * are in the same document.
+     */
+    private volatile boolean awaitingNewAsset = false;
+    /**
      * The fill currently on screen, so a window can be drawn monotonically. UI thread only, and the only
      * writer besides {@link #hideDownloadBar()}, which is what resets it — reading it off the view would
      * return the value a {@code ValueAnimator} is mid-way through, not the one the last event asked for.
@@ -1131,7 +1147,9 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             // KioskWatchdog reads lastDisplayProvenAtMs instead; wiring this line back into the ladder
             // would re-create the 19.8-hour white frame of 2026-11-08.
             lastRotationActivityMs = System.currentTimeMillis();
-            mediaManager.showNextImage(this);
+            // requestNextAsset() raises the bar's licence: from here until a display is proven this frame
+            // is legitimately behind, which is the only state in which a download may draw the bar.
+            requestNextAsset();
         } else {
             Log.i(TAG, "runOnTimer: skipping showNextImage (screen should be off / quiet hours)");
         }
@@ -2054,8 +2072,22 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     @Override
     public void showNextImage() {
         if (this.brightnessManager.getShouldTheScreenBeOn()) {
-            this.mediaManager.showNextImage(this);
+            requestNextAsset();
         }
+    }
+
+    /**
+     * Asks rotation for the next asset, and records that the panel is now waiting on one.
+     *
+     * <p>Every path that can start a display comes through here — the interval tick, the Next key, the LAN
+     * page's Next and Delete, the watchdog's two recovery rungs — because the download bar's licence is one
+     * fact and a rule that has to be repeated at each caller is the rule missed at the last one. Arming it
+     * for an off-timer rotation is what makes those fetches draw the bar: they are the panel waiting on a
+     * download, which is the only thing the bar means.
+     */
+    private void requestNextAsset() {
+        awaitingNewAsset = true;
+        mediaManager.showNextImage(this);
     }
 
     @Override
@@ -3250,6 +3282,9 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             return;
         }
         lastDisplayProvenAtMs = System.currentTimeMillis();
+        // Cleared above the panelIsDark() return below: content that loaded in the dark is still content
+        // that arrived, and a licence held through quiet hours would draw the bar over a black panel.
+        awaitingNewAsset = false;
         displayProvenCount++;
         // The durable "what has this frame been showing" line. Its three per-type predecessors
         // (displayPictures / displayVideo / displayWebsite) were folded into the board's derived row during
@@ -3304,6 +3339,9 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     private void noteDisplayUnchanged(String pathOrUrl) {
         if (pathOrUrl != null && pathOrUrl.equals(reproveTarget().pathOrUrl)) {
             lastDisplayProvenAtMs = System.currentTimeMillis();
+            // The rotation is current, just not newly drawn. Without this a one-asset library would stay
+            // behind forever and its next counted download would draw the bar every interval.
+            awaitingNewAsset = false;
         }
     }
 
@@ -3740,7 +3778,7 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             // wedged frame is most likely to be diagnosed from, because this is what KioskWatchdog
             // reaches for, and the report it collects prints the same stale record.
             revealPhotoView();
-            mediaManager.showNextImage(this);
+            requestNextAsset();
         } catch (Exception e) {
             handleException(e);
         }
@@ -5381,8 +5419,8 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         // running and re-anchor its age to now. Standing aside strands nothing, because the close
         // that finds the count still at zero is whichever download ends last.
         runOnUiThread(() -> {
-            if (downloadBarAction(DownloadBarSignal.CYCLE_CLOSED, 0, downloadCountedInFlight())
-                    == DownloadBarAction.UNCHANGED) {
+            if (downloadBarAction(DownloadBarSignal.CYCLE_CLOSED, 0,
+                    downloadCountedInFlight(), awaitingNewAsset) == DownloadBarAction.UNCHANGED) {
                 return;
             }
             downloadStartedAtMs = 0L;
@@ -5408,7 +5446,7 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             }
             downloadProgressAtMs = nowMs;
         }
-        switch (downloadBarAction(signal, permille, inFlight)) {
+        switch (downloadBarAction(signal, permille, inFlight, awaitingNewAsset)) {
             case SHOW:
                 int fill = downloadBarFill(permille, downloadBarShownPermille);
                 progressIndicator.setMax(DOWNLOAD_BAR_MAX);
@@ -5460,14 +5498,19 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
      * <p>A finish or a close that finds a download counted says nothing about it, so it changes
      * nothing: that transfer's own events will speak, and whichever close lands with the count back at
      * zero is the one that ends the window.
+     *
+     * <p>The third fact is {@code awaitingAsset}: whether the rotation is waiting on content right now. A
+     * counted transfer that the panel is not waiting on has nothing to report — the bar says "this frame is
+     * behind", not "bytes are moving" — so it stays off, and a bar already on screen goes off with it.
      */
     static DownloadBarAction downloadBarAction(DownloadBarSignal signal, int permille,
-                                               boolean inFlight) {
+                                               boolean inFlight, boolean awaitingAsset) {
         if (!inFlight) {
             return DownloadBarAction.HIDE;
         }
         if (signal == DownloadBarSignal.TRANSFER_PROGRESS) {
-            return permille >= 0 ? DownloadBarAction.SHOW : DownloadBarAction.HIDE;
+            return awaitingAsset && permille >= 0
+                    ? DownloadBarAction.SHOW : DownloadBarAction.HIDE;
         }
         // TRANSFER_FINISHED draws nothing, and that is not the gap it appears to be. The read that carries a
         // body's last bytes is a <em>data</em> read, and ProgressResponseBody emits it with done == false and
@@ -5481,10 +5524,14 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
 
     /**
      * Whether an event is evidence that bytes are moving <em>now</em>, which is what the in-flight
-     * clocks record. Same two facts as the bar's rule and the same reason: asked on the UI thread, so
+     * clocks record. Two of the bar's three facts, and the same reason: asked on the UI thread, so
      * an event that arrives after the close that zeroed the clocks cannot re-anchor them to a transfer
      * that has ended. Bytes from a counted download count even when its length is undeclared, and so
      * draw no bar while still proving the transfer alive — which is why this is not the cell above.
+     *
+     * <p>It deliberately does <em>not</em> consult {@link #awaitingNewAsset}: the age of a running transfer
+     * is a measurement {@code /state} prints whether or not anything is late, and gating it with the bar
+     * would make {@code downloadInFlightMs()} go quiet exactly when a download is worth asking about.
      */
     static boolean downloadBytesCounted(DownloadBarSignal signal, boolean inFlight) {
         return inFlight && signal == DownloadBarSignal.TRANSFER_PROGRESS;
@@ -5660,7 +5707,7 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
                     panelNowProven(remaining);
                 }
                 if (mediaManager != null) {
-                    mediaManager.showNextImage(MainActivity.this);
+                    requestNextAsset();
                 }
             }
         });
@@ -5879,6 +5926,10 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
         // alive and displaying nothing, which is the 2026-11-08 failure.
         media.addProperty("lastDisplayProvenAtMs", lastDisplayProvenAtMs());
         media.addProperty("lastRotationTickAtMs", lastRotationActivityMs);
+        // The download bar's licence, printed beside the two clocks it sits between: false with a download
+        // running means a bar deliberately kept off, which is otherwise indistinguishable from a frame that
+        // has nothing to show.
+        media.addProperty("awaitingNewAsset", awaitingNewAsset);
         MediaAsset currentAsset = mediaManager.getCurrentAsset();
         if (currentAsset != null) {
             JsonObject current = new JsonObject();
