@@ -173,13 +173,14 @@ the only install mode in which a frame truly updates itself unattended.
 | Need to see where an update stands | `GET /state` → `update` block: `state`, `expectedVersionCode`, `lastError`, `attempts`, `stagedSource` (`manifest`/`upload`/empty — who owns the stage), `installMode` (`headless`/`adbd`/`defer-to-human`), `lastInstallAttempt` (`none`/`headless`/`adbd`/`intent`), `adbdReachable`, `loopbackAdbAllowed`, `tcpAdbArmedByApp`, `needsHumanConfirmation`, `installFiredAtMs` |
 | Staged but not installed | `/logs` says which transport failed. If `needsHumanConfirmation` is set, no silent install is possible on that frame: `/control?action=install-staged` (turns the screen on and shows the confirmation dialog there) |
 | Stuck / looping on a bad APK | `/control?action=update-reset` (deletes staged files and state) |
-| Something staged, but you have shipped since | Nothing to do: the next check re-reads the manifest and replaces the stage once the new build verifies (`stagedSource: "manifest"` in `/state` is what makes that true). To do it now, `/control?action=check-updates`. If `stagedSource` is `upload` or empty, the frame will not displace it — press **Update reset** first |
+| Something staged, but you have shipped since | Nothing to do: the next check re-reads the manifest and replaces the stage once the new build verifies (`stagedSource: "manifest"` in `/state` is what makes that true). To do it now, `/control?action=check-updates`. If `stagedSource` is `upload` or empty, the frame will not displace it — press **Discard staged** first |
 | Force a re-check now | `/control?action=check-updates` |
 | Pressed a button and nothing happened | `GET /state` → `update.command` names what the update thread is doing and `commandAgeMs` how long it has been doing it; `queueDepth` is what is waiting behind it. `workerRunning: false` with a non-empty `queueDepth` is the one broken state — restart the app |
 | Nothing ever arrives, and `lastError` says `manifest-fetch` or `download-failed` with an `SSLHandshakeException` | If the update host is HTTPS, this is a TLS gate, not a missing release: `lastError` carries a `[TLS gate: NAME]` note naming it. An empty note means the failure was never about certificates — the host is unreachable, not untrusted. See [docs/TRUST.md](TRUST.md) |
 
-The index page exposes **Check updates** / **Install on the frame** / **Update reset** buttons, and
-prints a standing notice there when an update is staged but waiting on a person.
+The page's **Settings** tab carries **Check for updates**, and while a build is staged that same card
+adds **Install on the frame** and **Discard staged**; the **Info** tab shows a standing notice whenever
+an update is staged but waiting on a person, with a link that jumps to Settings.
 Recovery is forward-fix only: a failed update leaves the last good version running; the app
 never downgrades or uninstalls itself.
 

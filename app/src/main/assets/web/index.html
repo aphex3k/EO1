@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- The page had no viewport meta at all, which is why a phone rendered it at desktop width and pinched
+     to read the tables (docs/WEBSERVER.md recorded that as current fact until this file existed). -->
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>EO frame</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="bar">
+  <div class="ident">
+    <span id="deviceName" class="name">frame</span>
+    <span id="deviceMeta" class="meta">connecting…</span>
+  </div>
+  <div class="identRight">
+    <button id="trustedState" class="pill" type="button" aria-expanded="false"
+      aria-controls="trustedNote">trusted net: ?</button>
+    <button id="tokenBtn" class="ghost" type="button">token</button>
+  </div>
+</header>
+<!-- Toggled by that pill, not permanently on the wall: what the switch implies is a thing an operator
+     asks about, not a notice that should out-rank the panel facts on every tab. -->
+<div id="trustedNote" class="note trustnote" hidden></div>
+<!-- A container, not a banner: renderBootWarnings fills it with zero or more .banner children and
+     unhides it once. Left as a .banner itself, every notice inside it would be double-bordered and
+     double-padded, and an empty one would still draw a box. -->
+<div id="bootWarn" hidden></div>
+<div id="toast" class="toast" hidden></div>
+
+<main id="views">
+  <section id="view-info" class="view" hidden>
+    <div class="actions">
+      <button type="button" data-act="next">Next</button>
+      <button type="button" data-act="screen">Screen</button>
+      <button type="button" data-act="brightness" data-method="POST">Brightness+</button>
+      <button type="button" id="refreshBtn" class="ghost">Refresh</button>
+    </div>
+    <div id="infoNotice"></div>
+    <div class="card" id="cardPanel"><h2>Panel</h2><dl id="panelFacts"></dl></div>
+    <div class="card" id="cardHealth"><h2>Health</h2><dl id="healthFacts"></dl></div>
+    <div class="card" id="cardDevice"><h2>Device</h2><dl id="deviceFacts"></dl></div>
+    <div class="card" id="cardNet"><h2>Network &amp; power</h2><dl id="netFacts"></dl></div>
+    <div class="card" id="cardMqtt"><h2>MQTT</h2><dl id="mqttFacts"></dl></div>
+    <p class="note" id="infoStamp"></p>
+  </section>
+
+  <section id="view-preview" class="view" hidden>
+    <div class="card">
+      <h2>On the wall</h2>
+      <p class="note" id="prevNote">nothing to preview</p>
+      <div id="prevStage" class="stage" hidden></div>
+      <div class="actions"><button type="button" id="prevLoad" hidden>Load video preview</button>
+        <button type="button" id="prevReload" class="ghost" hidden>Reload preview</button></div>
+      <p class="note" id="prevSize"></p>
+    </div>
+    <div class="card"><h2>Asset</h2><dl id="prevAsset"></dl></div>
+    <div class="card"><h2>Bytes</h2><dl id="prevBytes"></dl></div>
+    <div class="card"><h2>Measured from the file</h2><dl id="prevProbe"></dl></div>
+    <div class="card"><h2>Playback</h2><dl id="prevPlay"></dl></div>
+    <div class="card"><h2>Engine decision</h2><dl id="prevGate"></dl></div>
+    <p class="note" id="prevStamp"></p>
+  </section>
+
+  <section id="view-backends" class="view" hidden>
+    <div id="backendGate"></div>
+    <div id="backendsBody" hidden>
+      <div class="banner warn" id="localMissing" hidden></div>
+      <div id="backendRows"></div>
+      <div class="actions">
+        <button type="button" id="addImmich">+ Immich</button>
+        <button type="button" id="addFlickr">+ Flickr</button>
+        <button type="button" id="addLocal">+ Local uploads</button>
+        <button type="button" id="addWeb">+ Website</button>
+      </div>
+      <div class="card">
+        <h2>Removal request</h2>
+        <p class="note">Honours a Flickr owner's request: the frame stops showing the asset and stops
+          fetching it, durably. Leave the key empty to forget a whole backend. The key of the photo on
+          screen is <code>media.current.key</code> on the Diagnostics tab.</p>
+        <label>Asset key (optional)<input id="forgetAsset" type="text" placeholder="flickr-1:..."></label>
+        <div class="actions"><button type="button" id="forgetBtn">Forget</button></div>
+        <div id="forgetStatus" class="status"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-files" class="view" hidden>
+    <div class="banner warn" id="localMissingFiles" hidden></div>
+    <div class="card">
+      <h2>Upload</h2>
+      <p class="note" id="uploadCapNote"></p>
+      <input id="fileInput" type="file" multiple accept="image/*,video/*">
+      <div id="queueNote" class="note" hidden></div>
+      <div class="actions">
+        <button type="button" id="uploadStart" disabled>Start upload</button>
+        <button type="button" id="uploadRetry" class="ghost" hidden>Retry failed</button>
+      </div>
+      <div id="uploadProgress" class="progress" hidden>
+        <div id="uploadBar" class="bar-fill"></div>
+      </div>
+      <div id="uploadStatus" class="status"></div>
+      <ul id="uploadList" class="filelog"></ul>
+    </div>
+    <div class="card">
+      <h2>Last uploaded</h2>
+      <div id="lastShot" class="lastshot"><span class="note">nothing uploaded yet</span></div>
+    </div>
+    <div class="card">
+      <h2>Files <span id="fileCount" class="count"></span></h2>
+      <div id="storageNote" class="note"></div>
+      <ul id="fileList" class="list"></ul>
+    </div>
+  </section>
+
+  <section id="view-settings" class="view" hidden>
+    <div id="settingsGate"></div>
+    <div id="settingsBody" hidden>
+      <div class="card">
+        <h2>Slideshow</h2>
+        <label>Interval (minutes)<input id="cfgInterval" type="number" min="1" inputmode="numeric"></label>
+        <label>Time zone (IANA id)<input id="cfgTimezone" type="text" placeholder="America/Los_Angeles"></label>
+        <h3>Quiet hours <span class="note">cron: minute hour day month weekday</span></h3>
+        <div id="quietRows"></div>
+        <div class="actions"><button type="button" id="addQuiet">+ Add window</button></div>
+      </div>
+      <div class="card">
+        <h2>Self-recovery</h2>
+        <label class="check"><input id="cfgAutoReboot" type="checkbox">
+          <span>Reboot if nothing else recovers it
+            <span class="note">last rung of the kiosk ladder. Re-rotating, tearing the player down, cycling
+              Wi-Fi and restarting the app happen whether or not this is on.</span></span></label>
+      </div>
+      <div class="card">
+        <h2>Self-update</h2>
+        <label>Manifest URL (empty = off)<input id="cfgUpdateUrl" type="text"
+          placeholder="http://host/eo1/update-manifest.json"></label>
+        <label>Check interval (minutes)<input id="cfgUpdateCheck" type="number" min="5" max="1440"
+          inputmode="numeric"></label>
+        <div id="stagedBlock"></div>
+        <label>APK to stage<input id="apkFile" type="file" accept=".apk,application/vnd.android.package-archive"></label>
+        <div class="actions"><button type="button" id="uploadApk">Upload APK</button></div>
+        <div id="apkStatus" class="status"></div>
+      </div>
+      <div class="card">
+        <h2>MQTT (now-playing banner)</h2>
+        <label>Host<input id="cfgMqttHost" type="text" placeholder="tcp://192.168.1.155"></label>
+        <label>Port<input id="cfgMqttPort" type="number" inputmode="numeric"></label>
+        <label>Protocol<input id="cfgMqttProtocol" type="text" placeholder="tcp, ssl, ws, etc."></label>
+        <label>User<input id="cfgMqttUser" type="text"></label>
+        <label>Password<input id="cfgMqttPassword" type="password"></label>
+        <p class="note">Reads one topic (<code>sonos/+</code>) and publishes nothing.</p>
+      </div>
+      <div class="card">
+        <h2>Text size</h2>
+        <p class="note" id="fontNote"></p>
+        <label>Multiplier<input id="fontScale" type="text" placeholder="1.0"></label>
+        <div class="actions">
+          <button type="button" id="setFontScale">Set</button>
+          <button type="button" id="resetFontScale" class="ghost">Reset to 1.0</button>
+        </div>
+        <div id="fontStatus" class="status"></div>
+      </div>
+      <div class="card">
+        <h2>Frame label &amp; diagnostics permission</h2>
+        <label>Device name<input id="devName" type="text" maxlength="64" placeholder="Kitchen"></label>
+        <div class="actions"><button type="button" id="setName">Set name</button></div>
+        <div id="nameStatus" class="status"></div>
+      </div>
+      <div class="card">
+        <h2>Configuration document</h2>
+        <div class="actions">
+          <button type="button" id="exportCfg">Export</button>
+          <button type="button" id="importCfg">Import</button>
+          <button type="button" id="rawToggle" class="ghost">Raw JSON</button>
+        </div>
+        <input type="file" id="cfgImportFile" accept=".json,application/json" hidden>
+        <textarea id="rawJson" rows="12" spellcheck="false" hidden></textarea>
+      </div>
+      <div class="actions sticky">
+        <button type="button" id="saveCfg" class="primary">Save configuration</button>
+      </div>
+      <div id="cfgStatus" class="status"></div>
+      <div class="card debug-only" hidden>
+        <h2>Admin (debug build)</h2>
+        <label>Key code<input id="keycode" type="number" min="0" max="65535" value="26" inputmode="numeric"></label>
+        <div class="actions">
+          <button type="button" id="sendKey">Send key</button>
+          <button type="button" data-fill="26">POWER</button>
+          <button type="button" data-fill="223">SLEEP</button>
+          <button type="button" data-fill="132">F2</button>
+          <button type="button" data-fill="134">F4</button>
+          <button type="button" data-fill="62">SPACE</button>
+        </div>
+        <label>Force watchdog rung (1–5)<input id="wdLevel" type="number" min="1" max="5" value="1"
+          inputmode="numeric"></label>
+        <div class="actions"><button type="button" id="wdRun">Run rung</button></div>
+        <p class="note">Rung 5 reboots the device and only when <i>Reboot if nothing else recovers it</i>
+          is on. Always name the level — the route reads a missing one as rung 1.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-diag" class="view" hidden>
+    <div class="card">
+      <h2>Event log</h2>
+      <label class="check"><input id="logFollow" type="checkbox"><span>Follow (5 s)</span></label>
+      <div class="actions">
+        <button type="button" id="logRefresh">Refresh</button>
+        <button type="button" id="logMore" class="ghost">More lines</button>
+      </div>
+      <pre id="logText" class="log">…</pre>
+      <p class="note">The on-disk record (<code>files/eo1-app.log</code>) reaches back further than the
+        live one; the in-memory ring is what <i>Follow</i> tails.</p>
+    </div>
+    <div class="card">
+      <h2>Diagnostics reports</h2>
+      <div class="actions"><button type="button" id="captureReport">Capture now</button></div>
+      <div id="captureStatus" class="status"></div>
+      <ul id="reportList" class="list"></ul>
+    </div>
+    <div class="card">
+      <h2>Crash reports</h2>
+      <ul id="crashList" class="list"></ul>
+    </div>
+    <div class="card">
+      <h2>State document</h2>
+      <div class="actions"><button type="button" id="stateRefresh">Refresh</button></div>
+      <pre id="stateText" class="log">…</pre>
+    </div>
+  </section>
+</main>
+
+<nav class="tabs" id="tabs">
+  <button type="button" data-view="info">Info</button>
+  <button type="button" data-view="preview">Preview</button>
+  <button type="button" data-view="backends">Backends</button>
+  <button type="button" data-view="files">Files</button>
+  <button type="button" data-view="settings">Settings</button>
+  <button type="button" data-view="diag">Diagnostics</button>
+</nav>
+
+<div id="overlay" class="overlay" hidden>
+  <div class="sheet">
+    <div class="sheetHead">
+      <span id="sheetTitle"></span>
+      <button type="button" id="sheetClose" class="ghost">Close</button>
+    </div>
+    <div id="sheetBody" class="sheetBody"></div>
+  </div>
+</div>
+
+<dialog id="tokenDialog">
+  <form method="dialog">
+    <h2>Configuration token</h2>
+    <p class="note">Read it off this frame: options dialog → <i>Media</i> tab, below the <i>Trusted
+      Network</i> checkbox. It is remembered in this browser. Everything that changes the frame —
+      configuration, the frame label, the text size, an APK, a removal request — needs it.</p>
+    <label>Token<input id="tokenInput" type="password" size="34" autocomplete="off"
+      spellcheck="false" style="font-family:ui-monospace,monospace"></label>
+    <div class="actions">
+      <button type="submit" value="cancel" class="ghost">Cancel</button>
+      <button type="button" id="tokenSave" class="primary">Remember</button>
+    </div>
+  </form>
+</dialog>
+
+<p class="noscript"><b>This page needs JavaScript.</b> It is built for a modern browser on a second
+  device — the frame's own Android 4.4 browser cannot run it, and never could.
+  Raw data is still readable without it: <a href="/state">/state</a>, <a href="/files">/files</a>,
+  <a href="/log/file">/log/file</a>.</p>
+<noscript><style>#views,#tabs{display:none!important}.noscript{display:block!important}</style></noscript>
+<script src="/app.js"></script>
+</body>
+</html>

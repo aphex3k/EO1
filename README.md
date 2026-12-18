@@ -29,7 +29,7 @@ This concept guarantees that you control all aspects of the images displayed on 
 > **Uploads do not start working by themselves.** A frame's files only rotate once its configuration
 > holds a backend entry of type `local`. Nothing writes that entry for you — not the upload, not a
 > reboot — and until it exists, an uploaded file sits safely on disk, lists normally in the page's
-> Files table, looks perfectly healthy, and never reaches the screen. The options dialog's
+> Files tab, looks perfectly healthy, and never reaches the screen. The options dialog's
 > **"+ Add Local uploads"** button writes it in one tap, and that tap is the entire configuration of
 > a serverless frame. [Why it needs hands once](docs/SETUP.md#the-one-step-that-needs-hands).
 
@@ -50,7 +50,9 @@ Two minutes of this needs a browser; the first step needs the frame in your hand
    reads into writes.
 5. **Open `http://<frame>/` from any device on the LAN** — if that is refused, `http://<frame>:8080/`.
    No token, no flag, no login. The page header then names the address and port that actually bound.
-6. **Select up to 32 photos and press Upload.** They appear in the Files table at once.
+6. **Select the photos, then press Start upload.** Nothing is sent until you press it; after that they
+   go up **one file per request**, each with its own progress, and appear in the page's Files tab as
+   they land. **Retry failed** re-sends only the ones that did not.
 7. **They reach the panel within one interval** (minutes; default 5) — or when you press **Next**.
    New files are interleaved into the current cycle's unshown tail, so an upload may not be the very
    next picture.
@@ -105,8 +107,13 @@ Three things people get wrong:
   same way now: anything not already the panel's own shape is cropped to fill rather than shown whole with
   bars. Compose for that — if the edges matter, make it 9:16.
 - A video holds the whole interval and loops inside it, **muted** — and an EO1 has no audio output at all.
-- An upload cap you exceed lands **zero** files, not a partial batch: 32 files, 512 MB each, 2 GB per
-  request. Everything is parsed into a staging area before any file is renamed.
+- An upload request that breaches a cap lands **zero** files, not a partial batch: 32 files
+  (`MAX_UPLOAD_PARTS`), 512 MB each (`MAX_UPLOAD_BYTES`), 2 GB in one request
+  (`MAX_UPLOAD_TOTAL_BYTES`) — everything is parsed into a staging area before any file is renamed.
+  The page cannot put you in that position: it sends one file per request, and it reads those numbers
+  from the frame (`GET /boot`) rather than copying them out of this document, so what it warns you about
+  is what this build enforces. A `POST /upload` from anything else still can, which is why the route
+  keeps checking.
 
 And the consequence of having no server behind you: an uploaded clip is never routed to a lighter
 copy, because there is no fallback source to route *to*. A file that is merely too heavy displays in
@@ -115,8 +122,8 @@ server transcode.
 
 ## When a photo doesn't show up
 
-1. In the page's Files table, look for **`<name>.incompat.txt`** beside the file that never appeared,
-   and open it. It carries the file's size and dimensions, the exact reason, a fix instruction, and a
+1. In the page's Files tab, look for **`<name>.incompat.txt`** beside the file that never appeared, and
+   press **Read** on it (or open the **out of rotation** badge on the blocked file's own row). It carries the file's size and dimensions, the exact reason, a fix instruction, and a
    JSON block naming the model, Android version and app build — everything needed to file a bug
    report without going near the frame.
 2. Apply its fix (JPEG or PNG; H.264 in MP4, long side ≤ 1920 px) and re-upload.
@@ -178,7 +185,7 @@ wrap from the top back down to 0.3 is intentional — it is how a frame comes ba
 
 | From a keyboard (EO1) | From the web page (either board) |
 |---|---|
-| `C` options · `SPACE` screen · `S` next · `U` check updates · `F2`/`F4` | **Next** · **Screen** · **Brightness** · **Check updates** · **Install on the frame** · **Update reset** |
+| `C` options · `SPACE` screen · `S` next · `U` check updates · `F2`/`F4` | **Next** · **Screen** · **Brightness+** on the Info tab; **Check for updates**, and while something is staged **Install on the frame** and **Discard staged**, on Settings |
 
 ### The MQTT tab
 
@@ -197,12 +204,30 @@ Every frame runs one, from the first launch, with no setting that turns it off. 
 **80** and falls back to **8080** when binding fails — which it does for a sideloaded install, where
 the low port answers `EACCES` — and both its own header and `/state`'s `app.webPort` report which one
 won. It is plain HTTP with no login, reachable by anything on the LAN: **treat the network as the
-perimeter.** Every file it hands out arrives as a download, because the frame's screen is the gallery
-and the page is the loading dock.
+perimeter.** It is one static shell with six tabs — **Info**, **Preview**, **Backends**, **Files**,
+**Settings**, **Diagnostics** — that reads everything from the JSON routes, and it is written for a phone
+rather than for the frame that serves it. **Preview** is the one that looks at the wall: the stage takes
+the hung panel's own aspect ratio and aspect-fills it the way the panel does — `centerCrop` for images,
+`aspectScale` about the view centre for video — so what you see is the crop the wall makes, not a
+friendlier letterboxed version, and the caption states how much of the decode that crop discards. Clips
+and animated images loop, because the frame loops them. Every fact the app already publishes about the
+asset sits beside it, and the page asks the frame for no byte it does not already have on disk. A
+photograph loads by itself; a clip waits for *Load video preview*, because a streaming video occupies one
+of the frame's three web workers for its whole length and the server answers no partial request, so a clip
+is one sequential read rather than a player with a scrubber. An uploaded or cached file
+is served **inline** only when its type is one a browser draws rather than runs — `image/*`, `video/*`,
+`text/*` — so the page previews the newest upload and reads a sidecar report instead of saving them;
+anything else, including any extension the frame's content-type map does not know — which covers an
+original named `.heic` on the wall as honestly as an odd upload — stays a **download**, because those bytes
+would otherwise be sniffed into something executable at the frame's own origin, which is the origin that
+holds the configuration token. Every response also carries `X-Content-Type-Options: nosniff` for the same
+reason. The buttons that *should* download carry `?dl=1`, and crash and diagnostics reports always arrive
+as attachments. The frame's screen is the gallery; the page is the loading dock, and a preview wall for
+what is safe to preview.
 
 | Needs | Routes |
 |---|---|
-| Nothing | upload, files, delete, control (next/screen/brightness/config), state, logs, crashes, reports, *Capture now*, health |
+| Nothing | upload, files, delete, control (next/screen/brightness/config), state (with `?skip=` for the blocks a phone does not display), boot, logs, crashes, reports, *Capture now*, health, and a read of the media cache the **Preview** tab shows the wall from (`GET /cache/<name>` — one cached artifact by name, no delete beside it) |
 | *Trusted Network* **+** the per-device token | `/config`, config download and import, `POST /update`, `POST /devicename` |
 | Debug builds only | `keyevent`, `watchdog`, `action=show` |
 
@@ -210,8 +235,11 @@ Two seams worth knowing before you need the page: the configuration **token** is
 one place — the dialog's Media tab, and only while the flag is *already* on — and that flag has no
 browser route at all, since the options dialog is its only writer. So **adding a second source or
 changing the interval is the one thing that still needs hands.** Everything else, including deleting
-a photo, does not. And note the asymmetry: deleting a crash *report* enforces a same-origin check,
-while deleting a *photo* enforces nothing.
+a photo, does not. Every delete on the frame — a crash report, a diagnostics report, an uploaded
+photo — asks the same same-origin question, which closes the one gap this document used to record as
+deliberate: erasing a person's photograph used to be the only destructive route that checked nothing,
+and the check is about *someone else's page*, not about you, since a script with no `Origin` header
+still gets through on all three.
 
 The full route-by-route reference is [docs/WEBSERVER.md](docs/WEBSERVER.md).
 
@@ -267,9 +295,10 @@ Template: [`configuration_example.json`](configuration_example.json).
 - **Quiet hours** — a list of 5-field cron expressions, evaluated in `selectedTimeZoneId`; the matching rules and examples are under [Day to day](#day-to-day). Old `startQuietHour`/`endQuietHour` values are migrated to the equivalent expression on load; a single whole-hour window is mirrored back into those fields on save so older APKs keep working.
 - **Legacy configs** — an old file with flat `host`/`userid`/`password` is migrated on load to a single `immich-1` backend and rewritten on disk; the flat fields are kept mirrored on save so older APK versions can still read the file.
 - **Editing** — three routes: the options dialog's Media tab, which opens by itself on a frame with no
-  valid backend (or on `C` on a connected keyboard); the **config** action on the page from any
-  browser, which raises that same dialog on the frame's screen — though operating it still needs a
-  pointer, and the page's own config editor needs *Trusted Network*, which has no browser route; or
+  valid backend (or on `C` on a connected keyboard); the `config` control route typed into any
+  browser — `http://<frame>:8080/control?action=config`, which raises that same dialog on the frame's
+  screen (the page has no button for it; it is a URL) — though operating it still needs a pointer, and
+  the page's own editor needs *Trusted Network*, which has no browser route; or
   editing `configuration.json` directly, which on an EO2 is a `adb push` and a reboot.
 - If a backend's server is unreachable or a credential is wrong, that backend is skipped for the cycle and the rest keep rotating. A web page that fails to load is abandoned the same way: the frame shows the next asset in the pool instead of a blank panel and retries the page on its next turn.
 
@@ -354,8 +383,10 @@ several clients, not several pollers.
 Photos the frame has already fetched are cached on the frame like any other source, and the retention rule
 is Flickr's, not the app's: a photo idle for 30 days gives up its cached copy, a photo still in rotation
 does not churn, and a photo that has been deleted or made private is freed at the next pool rebuild. If an
-owner asks for a photo to be removed, the frame's config page has **Forget this Flickr asset** — which
-stops showing it permanently, rather than re-downloading it on the next rotation.
+owner asks for a photo to be removed, the page's gated Backends tab has a **Removal request** card:
+paste the asset key — or leave it empty to forget everything that backend has ever listed — and press
+**Forget**, which stops showing it permanently instead of re-downloading it on the next rotation. A
+Flickr row also carries its own **Forget this backend** button.
 
 ## Show a web page (limited)
 
@@ -428,7 +459,9 @@ own — [docs/UPDATING.md](docs/UPDATING.md).
   Every one can also be downloaded back off the frame through the files route, if you want a second copy.
 - **The LAN server is unsecured plain HTTP with no login, by design.** Anything about this frame is
   visible to the whole subnet. Config routes, APK upload and the device name sit behind the flag and
-  token; file deletes are the one write route with no same-origin check. On an EO2, TCP adb is open on
+  token. Every delete — uploaded file included — asks whether the request came from this frame's own
+  page, but that is a guard against *another site's* form, not authentication: a client that sends no
+  `Origin` header at all, which is what curl and a script do, passes. On an EO2, TCP adb is open on
   port 5555 as root in the shipped ROM, and no setting in this app turns that off.
 - **An Immich password sits in cleartext in `configuration.json`.** There is no API-key alternative.
   A Flickr **application key** is stored the same way, and is a credential in the same sense: anyone who
