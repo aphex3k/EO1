@@ -64,6 +64,11 @@ public class FlickrRetentionTest {
         }
 
         @Override
+        public int clearMediaCache(File cacheDir) {
+            throw new AssertionError("a retention sweep never clears the whole store");
+        }
+
+        @Override
         public int forgetAssets(String backendId, String assetKey) {
             throw new AssertionError("not called from here");
         }

@@ -28,6 +28,25 @@ public interface MediaManagerInterface {
     int dropCachedAsset(String backendId, String rawId);
 
     /**
+     * Frees every artifact in the current media cache — the originals and {@code _fb} server transcodes
+     * this frame fetched — leaving everything else on disk alone.
+     *
+     * <p>It is a whole-store clear, not a second deletion authority: each file goes through
+     * {@link #removeFromCache(File)}, which applies the same ownership test eviction uses, so a foreign
+     * name sitting in the cache directory survives and {@code filesDir/uploaded} is never entered. No
+     * backend is told; the cache is the app's own copy, and whatever the rotation needs again is
+     * re-fetched on the next pass.
+     *
+     * <p>Owned partial downloads are included: a transfer that was already streaming must not be able
+     * to rename bytes into the cache after the clear. A failed unlink is an error, not an empty result.
+     *
+     * @param cacheDir the activity's real cache directory, available before the first rotation
+     * @return how many cache files were actually freed; zero means nothing was cached, which is a normal
+     *         answer and not a failure
+     */
+    int clearMediaCache(File cacheDir);
+
+    /**
      * Tells a backend to stop showing and holding one asset, or everything it can reach, for as long as
      * this install exists. This is the honoured form of a service's removal request: a delete that the
      * next catalog build undoes would violate the clause rather than satisfy it.

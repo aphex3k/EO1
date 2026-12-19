@@ -1961,6 +1961,29 @@ function captureReport() {
       .then(function () { $('captureReport').disabled = false; });
 }
 
+function clearMediaCache() {
+  // A whole-store purge, so it asks first — the same shape as the Delete buttons. The count it reports is
+  // files the frame was entitled to delete, which is not the same as bytes: a file that refused to unlink
+  // is not counted.
+  if (!window.confirm('Clear this frame’s media cache? It deletes every downloaded original and server'
+      + ' transcode. Nothing you uploaded is touched, and the frame re-downloads what it needs.')) {
+    return;
+  }
+  statusLine('clearCacheStatus', 'clearing…');
+  $('clearCache').disabled = true;
+  req('POST', '/cache/clear', { tokenGate: true }).then(function (j) {
+    if (j && j.ok) {
+      statusLine('clearCacheStatus', 'removed ' + num(j.removed, 0) + ' cached files', 'ok');
+      // The raw document on this same tab is where the new free space is readable; the Info tab's note
+      // keeps its older figure until the next poll.
+      loadStateDoc();
+    } else {
+      statusLine('clearCacheStatus', str(j && j.msg) || 'nothing cleared', 'bad');
+    }
+  }).catch(function (e) { statusLine('clearCacheStatus', e.message, 'bad'); })
+      .then(function () { $('clearCache').disabled = false; });
+}
+
 function loadCrashes() {
   req('GET', '/crash.json', { silent403: true }).then(function (j) {
     var list = $('crashList');
@@ -2135,6 +2158,7 @@ function wire() {
   $('logMore').addEventListener('click', function () { logLines = Math.min(4000, logLines * 2); loadLog(); });
   $('logFollow').addEventListener('change', function () { logFollowChanged(this.checked); });
   $('captureReport').addEventListener('click', captureReport);
+  $('clearCache').addEventListener('click', clearMediaCache);
   $('stateRefresh').addEventListener('click', loadStateDoc);
 
   document.addEventListener('visibilitychange', restartPolling);

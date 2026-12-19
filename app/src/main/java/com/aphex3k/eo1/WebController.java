@@ -129,13 +129,28 @@ public interface WebController {
      * Resolves a name inside the media cache — the bytes of an asset the frame fetched, which for
      * anything not uploaded sits beside the cache's other artifacts and is served by no other route.
      *
-     * <p>Read-only, and bounded by the same ownership rule eviction uses: the name must match
+     * <p>Read-only per name, and bounded by the same ownership rule eviction uses: the name must match
      * {@code MediaCacheManager}'s owned-cache pattern and already be a file in this generation's cache
      * directory. No backend is contacted to satisfy it.
      *
      * @return the file, or {@code null} when the name is not an owned cache name or is not on disk.
      */
     File cachedMediaFile(String name);
+
+    /**
+     * Frees the whole media cache: the originals and the {@code _fb} server transcodes this frame fetched
+     * from Immich or Flickr, which the next rotation re-downloads whatever it still needs.
+     *
+     * <p>What it never deletes is what the operator uploaded ({@code filesDir/uploaded}), the crash and
+     * diagnostics stores, the update staging directory, {@code configuration.json} or SharedPreferences.
+     * There is no per-name delete beside {@link #cachedMediaFile(String)} and this adds none: the purge
+     * goes through {@code MediaManager.removeFromCache} for every file it touches, so the ownership test
+     * is that one test and not a second answer to "what may be unlinked here".
+     *
+     * @return how many cache files were actually freed; zero means the store was already empty, which is
+     *         a normal answer and not a failure
+     */
+    int clearMediaCache();
 
     /** Deletes an uploaded file by name. */
     boolean deleteUploadedFile(String name);

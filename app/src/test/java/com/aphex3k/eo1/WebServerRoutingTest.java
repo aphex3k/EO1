@@ -146,22 +146,29 @@ public class WebServerRoutingTest {
     }
 
     /**
-     * {@code /cache/<name>} is a prefix family with exactly one branch, and this is where "read-only by
-     * design" stops being a comment. The uploads family beside it splits into a get and a delete on a
-     * {@code /delete} suffix; the cache family must not, because the cache is the app's to reclaim and a
-     * second deletion path beside {@code MediaCacheManager}'s eviction would be a second answer to "what may
-     * be unlinked here".
+     * {@code /cache/<name>} is a prefix family with one read branch and one exact clear, and this is where
+     * "no per-name delete" stops being a comment. The uploads family beside it splits into a get and a
+     * delete on a {@code /delete} suffix; the cache family must not, because a deletion path named for one
+     * file would be a second answer — per asset, with no owner — to "what may be unlinked here".
+     * {@code /cache/clear} is the exception that is not a second answer: it is one whole-store route that
+     * unlinks through {@code MediaManager.removeFromCache}, i.e. through the same ownership test eviction
+     * applies, so the test itself stays singular.
      *
-     * <p>The row that does the work is the last one: a {@code POST /cache/<name>/delete} — the exact shape a
-     * future contributor would add if someone asked for a "clear this from the cache" button — classifies as
-     * {@code cacheGet}, and the handler then refuses the verb, so there is nothing to delete and no route
-     * that quietly answers it. Add a {@code cacheDelete} branch and that assertion fails, which is the
-     * moment the gate tables above have to be re-read rather than left behind. Case-sensitivity is pinned
-     * beside it for the same reason: {@code /Cache/x.jpg} routing to the cache family would be an
-     * unauthenticated-looking spelling of a gated route.
+     * <p>Two rows do the work. {@code /cache/clear} must classify ahead of the prefix branch — placed
+     * after it, the clear would be swallowed into {@code cacheGet}, whose handler refuses every verb, and
+     * the page's button would silently do nothing. And {@code POST /cache/<name>/delete} still classifies
+     * as {@code cacheGet}: the per-file half a future contributor would reach for if someone asked to
+     * delete one asset off the wall is still not a route. Add a {@code cacheDelete} branch and that
+     * assertion fails, which is the moment the gate tables above have to be re-read rather than left
+     * behind. Case-sensitivity is pinned beside it for the same reason: {@code /Cache/x.jpg} routing to the
+     * cache family would be an unauthenticated-looking spelling of a gated route.
      */
     @Test
-    public void theCacheFamilyIsReadOnlyAndNamedByItsPrefixAlone() {
+    public void theCacheFamilyHasOneReadBranchAndOneExactClear() {
+        // The clear is an exact match placed above the prefix branch, and route() classifies by path for
+        // every verb — the dispatch is what refuses a GET of it.
+        assertEquals("cacheClear", WebServer.route("POST", "/cache/clear"));
+        assertEquals("cacheClear", WebServer.route("GET", "/cache/clear"));
         assertEquals("cacheGet", WebServer.route("GET",
                 "/cache/178a4ea6-6675-49c7-be59-674b84987622.jpg"));
         assertEquals("cacheGet", WebServer.route("GET", "/cache/178a4ea6-6675-49c7-be59-674b84987622_fb.mp4"));
@@ -170,7 +177,8 @@ public class WebServerRoutingTest {
         assertEquals("cacheGet", WebServer.route("DELETE", "/cache/a.jpg"));
         // A bare prefix is still the family: the handler resolves "" and answers 404.
         assertEquals("cacheGet", WebServer.route("GET", "/cache/"));
-        // There is no delete half, and no near-miss spelling of the family.
+        // There is no per-name delete half, and no near-miss spelling of the family. The clear above is a
+        // whole-store route; a name still buys only a read.
         assertEquals("cacheGet", WebServer.route("POST", "/cache/a.jpg/delete"));
         assertEquals("unknown", WebServer.route("GET", "/cache"));
         assertEquals("unknown", WebServer.route("GET", "/cache2/a.jpg"));
@@ -334,6 +342,7 @@ public class WebServerRoutingTest {
         {"deviceName", "handleDeviceNamePost(", "POST"},
         {"fontScale", "handleFontScalePost(", "POST"},
         {"forgetMedia", "handleForgetPost(", "POST"},
+        {"cacheClear", "controller.clearMediaCache(", "POST"},
     };
 
     /**
@@ -366,6 +375,7 @@ public class WebServerRoutingTest {
         {"fontScale", "handleFontScalePost("},
         {"forgetMedia", "handleForgetPost("},
         {"cacheGet", "controller.cachedMediaFile(", "serveMedia(os,"},
+        {"cacheClear", "controller.clearMediaCache("},
     };
 
     /**
@@ -438,15 +448,21 @@ public class WebServerRoutingTest {
         for (String[] row : SAME_ORIGIN_ROUTES) {
             tabled.add(row[0]);
         }
+        // Every controller call that destroys something, named by its anchor rather than by a name
+        // pattern: a purge does not start with "delete", and a scan that only looked for that prefix
+        // would leave a whole-store clear sitting outside every gate assertion with this file green.
+        String[] anchors = {"controller.delete", "controller.clearMediaCache("};
         Set<String> destructive = new HashSet<String>();
-        int at = 0;
-        while (true) {
-            at = src.indexOf("controller.delete", at);
-            if (at < 0) {
-                break;
+        for (String anchor : anchors) {
+            int at = 0;
+            while (true) {
+                at = src.indexOf(anchor, at);
+                if (at < 0) {
+                    break;
+                }
+                destructive.add(enclosingCaseKey(src, at));
+                at += anchor.length();
             }
-            destructive.add(enclosingCaseKey(src, at));
-            at += "controller.delete".length();
         }
         assertTrue("found no destructive controller call at all — the dispatch was rewritten and this"
                 + " table is now asserting nothing. Re-read the handlers.", destructive.size() >= 3);

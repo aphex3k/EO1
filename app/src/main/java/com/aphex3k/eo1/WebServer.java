@@ -332,9 +332,15 @@ public class WebServer {
             }
             return "fileGet";
         }
-        // Read-only by design: there is no /cache/<name>/delete, because the cache is the app's to
-        // reclaim and a second deletion path beside MediaCacheManager's eviction would be a second
-        // answer to "what may be unlinked here".
+        // The one clear the store has, and it has to be matched before the prefix branch below or that
+        // branch swallows it into cacheGet, whose handler refuses every verb — the button would then do
+        // nothing at all and look like a dead page. There is still no per-name delete: this route goes
+        // through MediaManager.removeFromCache, so the ownership test stays one answer rather than two.
+        if (path.equals("/cache/clear")) {
+            return "cacheClear";
+        }
+        // Read-only per name by design: there is no /cache/<name>/delete, because a second deletion path
+        // beside MediaCacheManager's eviction would be a second answer to "what may be unlinked here".
         if (path.startsWith("/cache/")) {
             return "cacheGet";
         }
@@ -974,6 +980,38 @@ public class WebServer {
                     return;
                 }
                 handleForgetPost(params, os);
+                break;
+            }
+
+            case "cacheClear": {
+                // Frees the whole media cache. POST-only, token-gated and same-origin like every other
+                // destructive write, because what it unlinks is this frame's copy of the operator's
+                // library. Synchronous is right: the work is a bounded walk of unlinks, exactly like
+                // POST /forget, and a reply that says how many went is the whole product of the call.
+                if (!method.equals("POST")) {
+                    send(os, 405, "text/plain", "method not allowed");
+                    return;
+                }
+                String clearGate = configGateError(params);
+                if (clearGate != null) {
+                    sendJson(os, 403, errorJson(clearGate));
+                    return;
+                }
+                if (!configWriteAllowed(headers, boundPort)) {
+                    sendJson(os, 403, errorJson("cross-origin request rejected"));
+                    return;
+                }
+                int removed;
+                try {
+                    removed = controller.clearMediaCache();
+                } catch (Exception e) {
+                    sendJson(os, 500, errorJson("clear failed: " + e.getClass().getSimpleName()));
+                    return;
+                }
+                JsonObject cleared = new JsonObject();
+                cleared.addProperty("ok", true);
+                cleared.addProperty("removed", removed);
+                sendJson(os, 200, cleared);
                 break;
             }
 

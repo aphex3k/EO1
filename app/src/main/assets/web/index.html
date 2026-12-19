@@ -222,6 +222,15 @@
       <ul id="reportList" class="list"></ul>
     </div>
     <div class="card">
+      <h2>Media cache</h2>
+      <div class="actions"><button type="button" id="clearCache" class="danger">Clear cache</button></div>
+      <div id="clearCacheStatus" class="status"></div>
+      <p class="note">Frees the files this frame <b>downloaded</b> — Immich/Flickr originals and the server
+        transcodes it fetched as a fallback. It deletes nothing you uploaded, and the frame simply
+        re-downloads whatever the next rotation needs. Needs <i>Trusted Network</i> on and the
+        configuration token in this browser.</p>
+    </div>
+    <div class="card">
       <h2>Crash reports</h2>
       <ul id="crashList" class="list"></ul>
     </div>

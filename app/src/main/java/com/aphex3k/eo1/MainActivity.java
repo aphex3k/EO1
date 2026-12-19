@@ -3363,6 +3363,13 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
             }
             return;
         }
+        if (file != null && !file.isFile()) {
+            // Clear Cache may have unlinked this artifact after acquisition. Its absence says nothing
+            // about decodability; leave the asset untagged and let the next rotation fetch it again.
+            Log.w(TAG, "playbackFallback: " + assetId + " cache artifact disappeared;"
+                    + " retrying on the next rotation without tagging it");
+            return;
+        }
         if (stage == DisplayStage.FALLBACK && silentDescent) {
             // The rungs ran out and nobody ever <em>refused</em> these bytes — each accepted them and put
             // nothing on the panel, which is a statement about this frame's draw pass and not about the file.
@@ -6229,6 +6236,20 @@ public class MainActivity extends AppCompatActivity implements BrightnessManager
     @Override
     public File cachedMediaFile(String name) {
         return mediaManager != null ? mediaManager.cachedMediaFile(name) : null;
+    }
+
+    /**
+     * The page's "Clear cache" button. The activity supplies getCacheDir(), which exists even before the
+     * first rotation; the manager owns the ownership test and the mutex a download takes.
+     */
+    @Override
+    public int clearMediaCache() {
+        if (mediaManager == null) {
+            // A read of a missing manager answers 404; a purge that never ran must not answer
+            // {"ok":true,"removed":0}, which reads exactly like an empty store.
+            throw new IllegalStateException("media manager is not attached");
+        }
+        return mediaManager.clearMediaCache(getCacheDir());
     }
 
     @Override
