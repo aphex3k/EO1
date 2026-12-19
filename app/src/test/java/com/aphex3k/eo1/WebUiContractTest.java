@@ -337,6 +337,7 @@ public class WebUiContractTest {
         // The media cache, reached only by a URL the page assembles (see CONSTRUCTED_READ_URLS): the name
         // comes from /state, so no literal in app.js is ever a whole cache URL.
         {"/cache/178a4ea6-6675-49c7-be59-674b84987622.jpg", "cacheGet"},
+        {"/cache/clear", "cacheClear"},
         {"/crash.json", "crashJson"},
         {"/crash/crash-1-a-java-9.txt", "crashGet"},
         {"/crash/crash-1-a-java-9.txt/delete", "crashDelete"},
@@ -428,6 +429,7 @@ public class WebUiContractTest {
         TOKEN_GATED_KEYS.add("deviceName");
         TOKEN_GATED_KEYS.add("fontScale");
         TOKEN_GATED_KEYS.add("forgetMedia");
+        TOKEN_GATED_KEYS.add("cacheClear");
     }
 
     /**
@@ -605,9 +607,9 @@ public class WebUiContractTest {
                     + " with a sentence, not collect a 403. Enclosing calls: " + calls,
                     wrapped || gatedByReq);
         }
-        assertEquals("expected eight call sites across the seven gated routes (/config is read and"
+        assertEquals("expected nine call sites across the eight gated routes (/config is read and"
                 + " saved, and each of the others appears once) — a drop here means a control lost its"
-                + " only write, and a rise means a new gated call to review", 8, checked);
+                + " only write, and a rise means a new gated call to review", 9, checked);
     }
 
     private static String nameLeftOf(String src, int parenIndex) {

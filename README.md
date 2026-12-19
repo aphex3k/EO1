@@ -227,8 +227,8 @@ what is safe to preview.
 
 | Needs | Routes |
 |---|---|
-| Nothing | upload, files, delete, control (next/screen/brightness/config), state (with `?skip=` for the blocks a phone does not display), boot, logs, crashes, reports, *Capture now*, health, and a read of the media cache the **Preview** tab shows the wall from (`GET /cache/<name>` — one cached artifact by name, no delete beside it) |
-| *Trusted Network* **+** the per-device token | `/config`, config download and import, `POST /update`, `POST /devicename` |
+| Nothing | upload, files, delete, control (next/screen/brightness/config), state (with `?skip=` for the blocks a phone does not display), boot, logs, crashes, reports, *Capture now*, health |
+| *Trusted Network* **+** the per-device token | `/config`, config download and import, `POST /update`, `POST /devicename`, `GET /cache/<name>` (one cached artifact by name; the store has no per-name delete, only the whole-store clear below), `POST /cache/clear` (free the whole media cache) |
 | Debug builds only | `keyevent`, `watchdog`, `action=show` |
 
 Two seams worth knowing before you need the page: the configuration **token** is readable in exactly

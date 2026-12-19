@@ -1084,6 +1084,172 @@ public class MediaManagerCyclingTest {
     }
 
     /**
+     * The page's "Clear cache" button, at the end it has to reach: every artifact this frame fetched is
+     * gone — originals, {@code _fb} transcodes and the {@code .sha1} sidecars that travel with them — and
+     * nothing else moved. The foreign names are the ones an operator could plausibly find in the same
+     * directory, and the uploads folder is the one the app is forbidden to delete: the purge takes the
+     * cache directory as its whole universe, so the assertion is that it stayed inside it.
+     *
+     * <p>The count is files actually freed, so it excludes the sidecars {@code removeFromCache} took as a
+     * side effect and the foreign files it refused. A download's {@code .part-<n>} file is deliberately
+     * outside the owned-name pattern for eviction, but a whole-store clear also removes it: otherwise the
+     * transfer could rename its bytes into place after a successful purge.
+     */
+    @Test
+    public void clearMediaCacheEmptiesTheStoreAndSparesEverythingElse() throws Exception {
+        FakeListener listener = new FakeListener();
+        MediaManager mm = manager(Arrays.asList(backendA(1)), listener, 7L);
+        mm.prefetchEnabled = false;
+        File cacheDir = tmp.newFolder("clear-cache");
+        File uploads = tmp.newFolder("clear-uploads");
+        mm.showNextImageLocked(cacheDir, uploads, directPoster, false);
+
+        File original = new File(cacheDir, "01234567-89ab-cdef-0123-456789abcdef.jpg");
+        File fallback = new File(cacheDir, "01234567-89ab-cdef-0123-456789abcdef_fb.mp4");
+        File second = new File(cacheDir, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jpg");
+        File part = new File(cacheDir, "fedcba98-7654-3210-fedc-ba9876543210.mp4.part-1");
+        // An orphan sidecar — no media file beside it — is owned debris the clear must not leave, and a
+        // foreign name that merely ends in .sha1 is not owned at all and must survive.
+        File orphanSidecar = new File(cacheDir, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb.jpg.sha1");
+        File keepSidecar = new File(cacheDir, "keep.txt.sha1");
+        File keepText = new File(cacheDir, "keep.txt");
+        File keepConfig = new File(cacheDir, "configuration.json");
+        File keepShape = new File(cacheDir, "not-a-uuid.mp4");
+        File uploaded = new File(uploads, "my-holiday.jpg");
+        for (File f : new File[]{original, fallback, second, part, orphanSidecar, keepSidecar, keepText,
+                keepConfig, keepShape, uploaded}) {
+            Files.write(f.toPath(), "bytes".getBytes(StandardCharsets.UTF_8));
+        }
+        // The sidecar is what a re-use check reads; it must not outlive the bytes it digests.
+        Files.write(new File(original.getAbsolutePath() + ".sha1").toPath(),
+                "0123456789abcdef0123456789abcdef01234567".getBytes(StandardCharsets.UTF_8));
+
+        assertEquals("three owned artifacts, the partial download and the two owned sidecars",
+                6, mm.clearMediaCache(cacheDir));
+        assertFalse(original.isFile());
+        assertFalse(fallback.isFile());
+        assertFalse(second.isFile());
+        assertFalse("its digest went with it", new File(original.getAbsolutePath() + ".sha1").isFile());
+        assertFalse("a partial download must not land after a successful clear", part.isFile());
+        assertFalse("an orphan sidecar is owned debris and goes with the clear", orphanSidecar.isFile());
+        assertTrue("a foreign name ending in .sha1 is not owned", keepSidecar.isFile());
+        assertTrue(keepText.isFile());
+        assertTrue(keepConfig.isFile());
+        assertTrue("a media extension alone is not ownership", keepShape.isFile());
+        assertTrue("the operator's uploads are never in this walk's universe", uploaded.isFile());
+
+        assertEquals("a second press frees nothing", 0, mm.clearMediaCache(cacheDir));
+    }
+
+    /**
+     * The activity supplies its real cache directory even when no rotation has published one yet.
+     */
+    @Test
+    public void clearMediaCacheWithNothingCachedIsHarmless() throws Exception {
+        FakeListener listener = new FakeListener();
+        MediaManager mm = manager(Arrays.asList(backendA(1)), listener, 8L);
+        mm.prefetchEnabled = false;
+        File cacheDir = tmp.newFolder("clear-empty");
+
+        assertEquals(0, mm.clearMediaCache(cacheDir));
+        assertEquals(0, mm.clearMediaCache(new File(tmp.getRoot(), "cache-not-created")));
+    }
+
+    @Test
+    public void clearMediaCacheUnregistersAPartThatHasNotCreatedItsFile() throws Exception {
+        FakeListener listener = new FakeListener();
+        MediaManager mm = manager(Arrays.asList(backendA(1)), listener, 8L);
+        mm.prefetchEnabled = false;
+        File cacheDir = tmp.newFolder("clear-registered-part");
+        File owner = new File(cacheDir, "01234567-89ab-cdef-0123-456789abcdef.jpg");
+        File pending = new File(cacheDir, owner.getName() + ".part-91");
+        MediaManager.registerPart(pending);
+        assertTrue(MediaManager.hasPartFor(owner));
+
+        assertEquals(0, mm.clearMediaCache(cacheDir));
+        assertFalse("the pending transfer must not rename after the clear",
+                MediaManager.hasPartFor(owner));
+    }
+
+    @Test
+    public void clearMediaCacheReportsAFileThatCouldNotBeRemoved() throws Exception {
+        FakeListener listener = new FakeListener();
+        MediaManager mm = manager(Arrays.asList(backendA(1)), listener, 8L);
+        mm.prefetchEnabled = false;
+        File cacheDir = tmp.newFolder("clear-unlink-failure");
+        File blocked = new File(cacheDir, "01234567-89ab-cdef-0123-456789abcdef.jpg");
+        assertTrue("a directory with an owned cache name cannot be unlinked as a file", blocked.mkdir());
+
+        try {
+            mm.clearMediaCache(cacheDir);
+            fail("a failed unlink must not be reported as a successful clear");
+        } catch (IllegalStateException expected) {
+            assertTrue(expected.getMessage().contains("could not delete"));
+        }
+        assertTrue(blocked.exists());
+    }
+
+    /**
+     * A second clear while one is running is refused instead of queued on downloadMutex: a clear runs
+     * synchronously on one of WebServer's three worker threads, and two more clears parked on the mutex
+     * would occupy all three and take /state and update-reset down with them. The first clear is held
+     * inside its directory walk by a File that waits on a latch, which makes the overlap deterministic
+     * rather than a race between two fast walks.
+     */
+    @Test
+    public void aSecondClearWhileOneIsRunningIsRefused() throws Exception {
+        final FakeListener listener = new FakeListener();
+        final MediaManager mm = manager(Arrays.asList(backendA(1)), listener, 8L);
+        mm.prefetchEnabled = false;
+        final File cacheDir = tmp.newFolder("clear-concurrent");
+        final java.util.concurrent.CountDownLatch insideWalk =
+                new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch releaseWalk =
+                new java.util.concurrent.CountDownLatch(1);
+        final File blocking = new File(cacheDir.getAbsolutePath()) {
+            @Override
+            public File getAbsoluteFile() {
+                return this;
+            }
+
+            @Override
+            public File[] listFiles() {
+                insideWalk.countDown();
+                try {
+                    releaseWalk.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return super.listFiles();
+            }
+        };
+        final Throwable[] failure = new Throwable[1];
+        Thread clearer = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    mm.clearMediaCache(blocking);
+                } catch (Throwable t) {
+                    failure[0] = t;
+                }
+            }
+        });
+        clearer.start();
+        assertTrue("the first clear did not reach its walk",
+                insideWalk.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        try {
+            mm.clearMediaCache(cacheDir);
+            fail("a second clear must be refused, not queued on the mutex");
+        } catch (IllegalStateException expected) {
+            assertTrue(expected.getMessage().contains("already running"));
+        } finally {
+            releaseWalk.countDown();
+        }
+        clearer.join(5000);
+        assertTrue("the first clear failed: " + failure[0], failure[0] == null);
+    }
+
+    /**
      * Minimal ISOBMFF: {@code ftyp} + one {@code trak} carrying {@code mdhd} (1000 timescale, 1 s),
      * an {@code avc1} sample entry at the given coded size, and one {@code stsz} entry per frame.
      * Enough for {@link VideoHeaderProbe} to report {@code codedWidth/codedHeight} and

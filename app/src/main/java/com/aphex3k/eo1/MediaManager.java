@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -127,6 +128,17 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
      * putting back somewhere it does not belong.
      */
     private static final ConcurrentHashMap<String, File> partsInFlight = new ConcurrentHashMap<>();
+
+    /** Invalidates a transfer that was already streaming when a whole-store clear ran. */
+    private static final AtomicLong cacheClearGeneration = new AtomicLong();
+
+    /**
+     * One whole-store clear at a time. A second is refused rather than queued on downloadMutex: a clear
+     * runs synchronously on one of WebServer's three worker threads, and two more clears parked on the
+     * mutex would occupy all three and take /state and update-reset down with them — the two things an
+     * operator needs when the frame is in trouble.
+     */
+    private static final AtomicBoolean cacheClearInFlight = new AtomicBoolean();
 
     /**
      * The cache directory this instance has already swept.
@@ -610,6 +622,11 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
             public void run() {
                 MediaManagerListener mediaManagerListener = listener.get();
                 if (mediaManagerListener == null) {
+                    return;
+                }
+                if (shownFile != null && !shownFile.isFile()) {
+                    Log.w(TAG, "showNextImage: " + shown.key() + " was cleared before its handoff;"
+                            + " retrying on the next rotation");
                     return;
                 }
                 if (shown.type == MediaType.IMAGE) {
@@ -1549,6 +1566,16 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
         return source.url;
     }
 
+    private static File requireCacheFile(File cacheFile) throws MediaDownloadFailedException {
+        if (!cacheFile.isFile()) {
+            // A clear or another removal won the race after the rename. This is a wire/deletion failure,
+            // not evidence that the asset's bytes are incompatible.
+            throw new MediaDownloadFailedException(new IOException(
+                    "Cached asset disappeared before display: " + cacheFile.getName()));
+        }
+        return cacheFile;
+    }
+
     /**
      * Downloads (or verifies the cache for) a remote asset, original or fallback alike. A cached
      * file is reused only after an integrity check — checksum and size against the backend's
@@ -1596,6 +1623,7 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
     private File acquireRemoteFile(MediaAsset asset, MediaSource source, File cacheDir,
                                    boolean reportProgress, boolean declinedOriginal)
             throws MediaDownloadFailedException, IOException {
+        final long clearGeneration = cacheClearGeneration.get();
         boolean fallback = source.isFallback();
         ImmichType type = asset.type == MediaType.VIDEO ? ImmichType.VIDEO : ImmichType.IMAGE;
         File cacheFile = new File(cacheDir,
@@ -1611,7 +1639,7 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                     // not be read. One moov parse on the acquisition thread, which is where reading a file
                     // belongs; the alternative is the display path opening it on the draw thread instead.
                     rememberVideoFacts(asset, cacheFile);
-                    return cacheFile;
+                    return requireCacheFile(cacheFile);
                 }
                 VideoHeaderProbe.Probe probe = rememberVideoFacts(asset, cacheFile);
                 String reason = MediaCompatibility.incompatibleReasonForFile(
@@ -1626,7 +1654,7 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                             return null;
                         }
                     }
-                    return cacheFile;
+                    return requireCacheFile(cacheFile);
                 }
                 Log.w(TAG, "acquireRemoteFile: cached " + cacheFile.getName() + " is " + reason
                         + "; discarding it and falling back for " + asset.key());
@@ -1755,7 +1783,8 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                         // refusing is the terms-of-use behaviour, not a filesystem quirk. Failing WITH a cause
                         // is equally deliberate: a cause-less failure is the rung-failure the ladder reads as a
                         // verdict about the asset, and this one is nobody's asset — it is somebody's deletion.
-                        partSurvived = partFile.isFile();
+                        partSurvived = partFile.isFile()
+                                && cacheClearGeneration.get() == clearGeneration;
                         swapped = partSurvived && partFile.renameTo(cacheFile);
                     } finally {
                         downloadMutex.unlock();
@@ -1791,6 +1820,7 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                                     + " was removed from the cache during the transfer"));
                 }
 
+                requireCacheFile(cacheFile);
                 if (MediaIntegrity.isDownloadValid(cacheFile, digest, fallback,
                         source.expectedChecksum, source.expectedBytes)) {
                     try {
@@ -1834,7 +1864,7 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                         // `cacheFileName(…, fallback)` gives this artifact its own name.
                         rememberVideoFacts(asset, cacheFile);
                     }
-                    return cacheFile;
+                    return requireCacheFile(cacheFile);
                 }
 
                 Log.w(TAG, "acquireRemoteFile: download of " + cacheFile.getName()
@@ -2003,7 +2033,7 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
      * Whether any transfer in flight is streaming toward {@code cacheFile}, which is how
      * {@link #removeFromCache} knows there is something to remove when nothing exists at that name yet.
      */
-    private static boolean hasPartFor(File cacheFile) {
+    static boolean hasPartFor(File cacheFile) {
         String cachePath = cacheFile.getAbsolutePath();
         for (File part : partsInFlight.values()) {
             File owner = cacheFileOfPart(part);
@@ -2190,6 +2220,127 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                 String name = child.getName();
                 if (name.startsWith(rawId + ".") || name.startsWith(rawId + "_fb.")) {
                     removeFromCache(child);
+                    removed++;
+                }
+            }
+        } finally {
+            downloadMutex.unlock();
+        }
+        return removed;
+    }
+
+    /**
+     * Mirrors {@link #dropCachedAsset(String,String)} — same mutex and {@link #removeFromCache(File)}
+     * ownership path — with {@code MediaCacheManager}'s name pattern rather than an id prefix. The
+     * caller supplies the real cache directory, so this works before the first rotation publishes one.
+     * The walk includes owned part files and registered parts, never leaves {@code cacheDir}, and leaves
+     * uploads and foreign names alone. A failed unlink throws rather than reporting a successful purge.
+     *
+     * <p>Counted only when the file is gone afterwards, sidecars included: an owned {@code .sha1}
+     * sidecar is a target in its own right, orphan ones included, so a sidecar that survives its unlink
+     * makes the clear fail rather than answer a successful purge with a file left on disk.
+     */
+    @Override
+    public int clearMediaCache(File cacheDir) {
+        if (cacheDir == null) {
+            throw new IllegalArgumentException("media cache directory is required");
+        }
+        if (!cacheClearInFlight.compareAndSet(false, true)) {
+            throw new IllegalStateException("a cache clear is already running");
+        }
+        try {
+            return clearMediaCacheHeld(cacheDir);
+        } finally {
+            cacheClearInFlight.set(false);
+        }
+    }
+
+    /** True when {@code file} is a {@code .sha1} sidecar of an owned media cache name. */
+    private static boolean isOwnedSidecar(File file) {
+        String name = file.getName();
+        return name.endsWith(".sha1") && MediaCacheManager.isOwnedMediaCacheName(
+                name.substring(0, name.length() - ".sha1".length()));
+    }
+
+    /** The walk itself, reached only with {@link #cacheClearInFlight} held by the caller. */
+    private int clearMediaCacheHeld(File cacheDir) {
+        final File dir = cacheDir.getAbsoluteFile();
+        // The activity supplies getCacheDir() even before the first rotation publishes mediaCacheDir,
+        // and removeFromCache's directory guard only bites when that field is set — so the walk needs
+        // no assignment of its own. Writing mediaCacheDir here would be a web thread publishing the
+        // rotation's cache directory as a side effect of a button press, for nothing.
+        int removed = 0;
+        downloadMutex.lock();
+        try {
+            // Any transfer that started before this point must refuse its final rename, even if it
+            // registered its part after the directory snapshot was taken.
+            cacheClearGeneration.incrementAndGet();
+            if (!dir.exists()) {
+                return 0;
+            }
+            if (!dir.isDirectory()) {
+                throw new IllegalStateException("media cache is not a directory: " + dir);
+            }
+            File[] children = dir.listFiles();
+            if (children == null) {
+                throw new IllegalStateException("could not list media cache: " + dir);
+            }
+            Set<File> targets = new HashSet<File>();
+            for (File child : children) {
+                File owner = cacheFileOfPart(child);
+                if (owner != null) {
+                    // A part is owned when its eventual media name is owned, not by the part suffix.
+                    if (MediaCacheManager.isOwnedMediaCacheName(owner.getName())) {
+                        targets.add(owner.getAbsoluteFile());
+                        targets.add(child.getAbsoluteFile());
+                    }
+                } else if (MediaCacheManager.isOwnedMediaCacheName(child.getName())) {
+                    targets.add(child.getAbsoluteFile());
+                }
+                if (isOwnedSidecar(child)) {
+                    // An owned sidecar is a target in its own right. Orphan ones — whose media file is
+                    // already gone — would otherwise be debris the clear leaves behind, and a sidecar
+                    // whose unlink fails after its media file went must be seen by the verification
+                    // below rather than let the route answer ok:true.
+                    targets.add(child.getAbsoluteFile());
+                }
+            }
+            // A registered part need not have been created yet, and therefore need not appear in the
+            // directory snapshot. Unregister it through removeFromCache so its later rename is refused.
+            for (File part : partsInFlight.values()) {
+                File owner = cacheFileOfPart(part);
+                File parent = part.getParentFile();
+                if (owner != null && parent != null
+                        && parent.getAbsolutePath().equals(dir.getAbsolutePath())
+                        && MediaCacheManager.isOwnedMediaCacheName(owner.getName())) {
+                    targets.add(owner.getAbsoluteFile());
+                    targets.add(part.getAbsoluteFile());
+                }
+            }
+            Set<String> existed = new HashSet<String>();
+            for (File target : targets) {
+                if (target.exists()) {
+                    existed.add(target.getAbsolutePath());
+                }
+            }
+            for (File target : targets) {
+                if (isOwnedSidecar(target)) {
+                    // removeFromCache refuses a sidecar name — it is not an owned media name — so the
+                    // media file's own removal takes the sidecar with it, and an orphan sidecar, which
+                    // has no media file to take it, is unlinked here directly. The result is left to the
+                    // verification pass below rather than swallowed here.
+                    target.delete();
+                } else {
+                    removeFromCache(target);
+                }
+            }
+            for (File target : targets) {
+                if (target.exists()) {
+                    // removeFromCache is best-effort for the rotation ladder. The operator-facing clear
+                    // must not turn an unlink failure into a successful purge.
+                    throw new IllegalStateException("could not delete cached file " + target);
+                }
+                if (existed.contains(target.getAbsolutePath())) {
                     removed++;
                 }
             }
@@ -2386,6 +2537,9 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                     mediaCacheDir = activity.getCacheDir();
                     final File cacheDir = mediaCacheDir;
                     File thumbnail = acquireRemoteFile(asset, source, cacheDir);
+                    if (thumbnail != null) {
+                        requireCacheFile(thumbnail);
+                    }
                     // The probe is the cheap way to avoid a fallback that is only a copy of the
                     // original; this is the guarantee that one does not survive when the probe could
                     // not answer — and, on this path, when acquireRemoteFile handed back a duplicate
@@ -2404,6 +2558,11 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                             if (mediaManagerListener == null) {
                                 return;
                             }
+                            if (shown != null && !shown.isFile()) {
+                                Log.w(TAG, "displayFallbackSource: " + key + " was cleared before its handoff;"
+                                        + " retrying on the next rotation without tagging it");
+                                return;
+                            }
                             if (isVideo) {
                                 mediaManagerListener.displayFallbackVideo(shown, key);
                             } else {
@@ -2416,7 +2575,10 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                     // which is the wire talking, not the clip.
                     Log.w(TAG, "displayFallbackSource: " + key, e);
                     postDebugInformation("Thumbnail", "Failed to get thumbnail for asset: " + key, key);
-                    if (mayTag) {
+                    if (mayTag && e instanceof MediaDownloadFailedException
+                            && e.getCause() == null) {
+                        // Only a cause-less asset verdict may reach the server. A caused download or
+                        // filesystem failure is somebody else's deletion or a wire problem; retry it.
                         tagAssetAsIncompatible(key);
                     }
                 }
