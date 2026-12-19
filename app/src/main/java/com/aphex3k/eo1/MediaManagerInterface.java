@@ -38,7 +38,9 @@ public interface MediaManagerInterface {
      * re-fetched on the next pass.
      *
      * <p>Owned partial downloads are included: a transfer that was already streaming must not be able
-     * to rename bytes into the cache after the clear. A failed unlink is an error, not an empty result.
+     * to rename bytes into the cache after the clear. Owned {@code .sha1} sidecars are targets in their
+     * own right, orphan ones included. A failed unlink is an error, not an empty result, and a second
+     * clear while one is running is refused rather than queued on a web thread.
      *
      * @param cacheDir the activity's real cache directory, available before the first rotation
      * @return how many cache files were actually freed; zero means nothing was cached, which is a normal

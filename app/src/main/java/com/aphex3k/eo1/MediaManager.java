@@ -133,6 +133,14 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
     private static final AtomicLong cacheClearGeneration = new AtomicLong();
 
     /**
+     * One whole-store clear at a time. A second is refused rather than queued on downloadMutex: a clear
+     * runs synchronously on one of WebServer's three worker threads, and two more clears parked on the
+     * mutex would occupy all three and take /state and update-reset down with them — the two things an
+     * operator needs when the frame is in trouble.
+     */
+    private static final AtomicBoolean cacheClearInFlight = new AtomicBoolean();
+
+    /**
      * The cache directory this instance has already swept.
      *
      * <p>An instance field, not a static one: a {@code MediaManager} is built per Activity, so a process that
@@ -2228,13 +2236,34 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
      * The walk includes owned part files and registered parts, never leaves {@code cacheDir}, and leaves
      * uploads and foreign names alone. A failed unlink throws rather than reporting a successful purge.
      *
-     * <p>Counted only when the file is gone afterwards; sidecars are counted with their media file.
+     * <p>Counted only when the file is gone afterwards, sidecars included: an owned {@code .sha1}
+     * sidecar is a target in its own right, orphan ones included, so a sidecar that survives its unlink
+     * makes the clear fail rather than answer a successful purge with a file left on disk.
      */
     @Override
     public int clearMediaCache(File cacheDir) {
         if (cacheDir == null) {
             throw new IllegalArgumentException("media cache directory is required");
         }
+        if (!cacheClearInFlight.compareAndSet(false, true)) {
+            throw new IllegalStateException("a cache clear is already running");
+        }
+        try {
+            return clearMediaCacheHeld(cacheDir);
+        } finally {
+            cacheClearInFlight.set(false);
+        }
+    }
+
+    /** True when {@code file} is a {@code .sha1} sidecar of an owned media cache name. */
+    private static boolean isOwnedSidecar(File file) {
+        String name = file.getName();
+        return name.endsWith(".sha1") && MediaCacheManager.isOwnedMediaCacheName(
+                name.substring(0, name.length() - ".sha1".length()));
+    }
+
+    /** The walk itself, reached only with {@link #cacheClearInFlight} held by the caller. */
+    private int clearMediaCacheHeld(File cacheDir) {
         final File dir = cacheDir.getAbsoluteFile();
         // The activity supplies getCacheDir() even before the first rotation publishes mediaCacheDir,
         // and removeFromCache's directory guard only bites when that field is set — so the walk needs
@@ -2268,6 +2297,13 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                 } else if (MediaCacheManager.isOwnedMediaCacheName(child.getName())) {
                     targets.add(child.getAbsoluteFile());
                 }
+                if (isOwnedSidecar(child)) {
+                    // An owned sidecar is a target in its own right. Orphan ones — whose media file is
+                    // already gone — would otherwise be debris the clear leaves behind, and a sidecar
+                    // whose unlink fails after its media file went must be seen by the verification
+                    // below rather than let the route answer ok:true.
+                    targets.add(child.getAbsoluteFile());
+                }
             }
             // A registered part need not have been created yet, and therefore need not appear in the
             // directory snapshot. Unregister it through removeFromCache so its later rename is refused.
@@ -2288,7 +2324,15 @@ public class MediaManager implements MediaManagerInterface, ApiServiceGenerator.
                 }
             }
             for (File target : targets) {
-                removeFromCache(target);
+                if (isOwnedSidecar(target)) {
+                    // removeFromCache refuses a sidecar name — it is not an owned media name — so the
+                    // media file's own removal takes the sidecar with it, and an orphan sidecar, which
+                    // has no media file to take it, is unlinked here directly. The result is left to the
+                    // verification pass below rather than swallowed here.
+                    target.delete();
+                } else {
+                    removeFromCache(target);
+                }
             }
             for (File target : targets) {
                 if (target.exists()) {
